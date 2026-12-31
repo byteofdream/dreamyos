@@ -1,0 +1,220 @@
+Use the verified PAT write-combining slot for the existing early GOP mapping. Coalesce packed scanline copies and fence each presentation.
+
+diff --git a/bsd/dev/i386/km.c b/bsd/dev/i386/km.c
+--- a/bsd/dev/i386/km.c
++++ b/bsd/dev/i386/km.c
+@@ -46,6 +46,7 @@
+ #include <sys/time.h>
+ #include <dev/kmreg_com.h>
+ #include <console/video_console.h>
++#include <kern/clock.h>
+ #include <kern/locks.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/i386/boot.h>
+@@ -220,6 +221,7 @@
+ #endif
+ 
+ extern struct vc_info vinfo;
++extern const int copysize_limit_panic;
+ extern int prism_mouse_state(int *, int *, unsigned int *, unsigned int *);
+ 
+ /* Keep mode switches serialized with frame copies. PE releases the text
+@@ -286,7 +288,7 @@
+ 		return EINVAL;
+ 	}
+ 	unsigned long stride = frame->width * 4UL;
+-	if (frame->pixels > ~0UL - stride * frame->height) {
++	if (stride > (unsigned long)copysize_limit_panic || frame->pixels > ~0UL - stride * frame->height) {
+ 		return EINVAL;
+ 	}
+ 	lck_mtx_lock(&dreamy_display_lock);
+@@ -302,17 +304,27 @@
+ 		PE_initialize_console(NULL, kPEReleaseScreen);
+ 		dreamy_graphics = true;
+ 	}
++	/* Coalesce consecutive rows only on a packed framebuffer. copyio()
++	 * panics on a transfer above its limit, which large modes can exceed. */
++	unsigned rows = stride == vinfo.v_rowbytes ? (unsigned)(copysize_limit_panic / stride) : 1;
++	uint64_t start = first ? mach_absolute_time() : 0;
+ 	int error = 0;
+-	for (unsigned y = 0; y < frame->height; ++y) {
++	for (unsigned y = 0; y < frame->height; y += rows) {
++		rows = MIN(rows, frame->height - y);
+ 		error = copyin(frame->pixels + y * stride,
+-		    (void *)(vinfo.v_baseaddr + (top + y) * (unsigned long)vinfo.v_rowbytes + left * 4UL), stride);
++		    (void *)(vinfo.v_baseaddr + (top + y) * (unsigned long)vinfo.v_rowbytes + left * 4UL), stride * rows);
+ 		if (error) {
+-			/* Weston retries failed rectangles with a full frame. */
+-			if (first) {
+-				dreamy_restore_text();
+-			}
+ 			break;
+ 		}
++	}
++	/* Order WC stores before a following blit or return to text mode. */
++	__asm__ volatile ("sfence" ::: "memory");
++	if (first && error) {
++		dreamy_restore_text();
++	} else if (first) {
++		uint64_t ns;
++		absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
++		printf("dreamyOS: first GOP blit %ux%u in %llu us\n", frame->width, frame->height, ns / 1000);
+ 	}
+ 	lck_mtx_unlock(&dreamy_display_lock);
+ 	return error;
+diff --git a/osfmk/i386/AT386/model_dep.c b/osfmk/i386/AT386/model_dep.c
+--- a/osfmk/i386/AT386/model_dep.c
++++ b/osfmk/i386/AT386/model_dep.c
+@@ -102,6 +102,8 @@
+ #include <i386/pmap.h>
+ #if CONFIG_MTRR
+ #include <i386/mtrr.h>
++#include <i386/pmap_internal.h>
++#undef DPRINTF
+ #endif
+ #include <i386/ucode.h>
+ #include <i386/pmCPU.h>
+@@ -580,6 +582,83 @@
+ 	return;
+ }
+ 
++#if CONFIG_MTRR
++extern struct vc_info vinfo;
++
++/* Check the actual boot mapping. pmap_cache_attributes() reports the
++ * unmanaged-page default, which cannot distinguish UC- from WC here. */
++static bool
++dreamy_gop_pages(vm_size_t size, pt_entry_t pat)
++{
++	const pt_entry_t mask = INTEL_PTE_VALID | INTEL_PTE_USER | INTEL_PTE_WRITE |
++	    INTEL_PTE_NCACHE | INTEL_PTE_WTHRU | INTEL_PTE_PAT | INTEL_PTE_PFN;
++	for (vm_size_t off = 0; off < size; off += PAGE_SIZE) {
++		vm_offset_t va = vinfo.v_baseaddr + off;
++		pd_entry_t *pde = pmap_pde(kernel_pmap, va);
++		if (!pde || (*pde & INTEL_PTE_PS)) {
++			return false;
++		}
++		pt_entry_t *pte = pmap_pte_internal(va, FALSE, pde);
++		if (!pte || (*pte & mask) != ((vinfo.v_physaddr + off) |
++		    INTEL_PTE_VALID | INTEL_PTE_WRITE | INTEL_PTE_NCACHE | pat)) {
++			return false;
++		}
++	}
++	return true;
++}
++
++/* The early console predates PAT initialization. Reuse its dedicated 4K
++ * mapping in place, before vcattach, progress callouts and secondary CPUs.
++ * The GOP is device memory and must only be accessed through this mapping,
++ * never through the generic physical aperture. Leave EFI runtime pages and
++ * system RAM alone. PCI apertures may be absent from the EFI map entirely. */
++static bool
++dreamy_gop_wc(void)
++{
++	const boot_args *args = PE_state.bootArgs;
++	const uint64_t pa = vinfo.v_physaddr;
++	const uint64_t bytes = (uint64_t)vinfo.v_height * vinfo.v_rowbytes;
++	const unsigned step = args->MemoryMapDescriptorSize;
++	int enabled = 1;
++	PE_parse_boot_argn("gopwc", &enabled, sizeof(enabled));
++	if (!enabled || !pa || pa != PE_state.video.v_baseAddr || !vinfo.v_baseaddr ||
++	    ((pa | vinfo.v_baseaddr) & PAGE_MASK) || vinfo.v_depth != 32 ||
++	    !vinfo.v_width || vinfo.v_width > vinfo.v_rowbytes / 4 || !bytes ||
++	    bytes > UINT32_MAX - PAGE_MASK || step < sizeof(EfiMemoryRange) ||
++	    !args->MemoryMapSize || args->MemoryMapSize % step) {
++		return false;
++	}
++	const vm_size_t size = round_page(bytes);
++	if (pa > UINT64_MAX - size || vinfo.v_baseaddr > UINT64_MAX - size) {
++		return false;
++	}
++	const vm_offset_t map = ml_static_ptovirt(args->MemoryMap);
++	for (unsigned off = 0; off < args->MemoryMapSize; off += step) {
++		const EfiMemoryRange *range = (const EfiMemoryRange *)(map + off);
++		uint64_t start = range->PhysicalStart;
++		if (start >= pa + size || (start <= pa && range->NumberOfPages <= ((pa - start) >> PAGE_SHIFT))) {
++			continue;
++		}
++		if ((range->Attribute & EFI_MEMORY_RUNTIME) ||
++		    (range->Type != kEfiMemoryMappedIO && range->Type != kEfiReservedMemoryType)) {
++			return false;
++		}
++	}
++	if (!dreamy_gop_pages(size, 0)) {
++		return false;
++	}
++	/* Drain prior accesses. pmap_map_bd invalidates existing translations. */
++	mfence();
++	wbinvd();
++	pmap_map_bd(vinfo.v_baseaddr, pa, pa + size, VM_PROT_READ | VM_PROT_WRITE, VM_WIMG_WCOMB);
++	if (!dreamy_gop_pages(size, INTEL_PTE_PAT)) {
++		pmap_map_bd(vinfo.v_baseaddr, pa, pa + size, VM_PROT_READ | VM_PROT_WRITE, VM_WIMG_IO);
++		return false;
++	}
++	return true;
++}
++#endif
++
+ /*
+  * Find devices.  The system is alive.
+  */
+@@ -626,7 +705,11 @@
+ 	/*
+ 	 * Set up PAT for boot processor.
+ 	 */
+-	pat_init();
++	boolean_t pat_wc = pat_init();
++	if (vinfo.v_physaddr) {
++		kprintf("dreamyOS: GOP mapping %s, stride %u\n",
++		    pat_wc && dreamy_gop_wc() ? "PAT WC" : "UC-", vinfo.v_rowbytes);
++	}
+ #endif
+ 
+ 	/*
+diff --git a/osfmk/i386/mtrr.c b/osfmk/i386/mtrr.c
+--- a/osfmk/i386/mtrr.c
++++ b/osfmk/i386/mtrr.c
+@@ -687,16 +687,17 @@
+ }
+ 
+ /*
+- * Initialize PAT (Page Attribute Table)
+- */
+-void
++ * Initialize PAT (Page Attribute Table). Report whether the WC slot used
++ * by pmap_map_bd() is available on this CPU.
++ */
++boolean_t
+ pat_init(void)
+ {
+ 	boolean_t       istate;
+ 	uint64_t        pat;
+ 
+ 	if (!(cpuid_features() & CPUID_FEATURE_PAT)) {
+-		return;
++		return FALSE;
+ 	}
+ 
+ 	istate = ml_set_interrupts_enabled(FALSE);
+@@ -707,6 +708,8 @@
+ 	/* Change PA6 attribute field to WC if required */
+ 	if ((pat & (0x07ULL << 48)) != (0x01ULL << 48)) {
+ 		mtrr_update_action(CACHE_CONTROL_PAT);
++		pat = rdmsr64(MSR_IA32_CR_PAT);
+ 	}
+ 	ml_set_interrupts_enabled(istate);
+-}
++	return ((pat >> 48) & 0xff) == MTRR_TYPE_WRITECOMBINE;
++}
+diff --git a/osfmk/i386/mtrr.h b/osfmk/i386/mtrr.h
+--- a/osfmk/i386/mtrr.h
++++ b/osfmk/i386/mtrr.h
+@@ -61,7 +61,7 @@
+     uint64_t length,
+     uint32_t mem_type);
+ 
+-extern void          pat_init(void);
++extern boolean_t     pat_init(void);
+ 
+ __END_DECLS
+ 

@@ -1,0 +1,57 @@
+Honor lowest-type negative selectors and the musl MSG_EXCEPT flag in msgrcv.
+
+diff --git a/bsd/kern/sysv_msg.c b/bsd/kern/sysv_msg.c
+index 3e5bfd0..a6adfa9 100644
+--- a/bsd/kern/sysv_msg.c
++++ b/bsd/kern/sysv_msg.c
+@@ -73,6 +73,9 @@
+ 
+ #if SYSV_MSG
+ 
++/* Additional msgrcv flag used by the dreamyOS x86_64 musl adapter. */
++#define DREAMY_MSG_EXCEPT 020000
++
+ static int msginit(void *);
+ 
+ #define MSG_DEBUG
+@@ -1238,21 +1241,29 @@ msgrcv_nocancel(struct proc *p, struct msgrcv_nocancel_args *uap, user_ssize_t *
+ 		} else {
+ 			struct msg *previous;
+ 			struct msg **prev;
++			long wanted = msgtyp;
++			/* A negative selector requests the lowest eligible type.
++			 * Pick it under the queue lock before checking the buffer
++			 * length. The normal FIFO scan then finds its oldest entry.
++			 * Unsigned negation also covers LONG_MIN. */
++			if (msgtyp < 0) {
++				unsigned long limit = 0UL - (unsigned long)msgtyp;
++				for (struct msg *m = msqptr->u.msg_first; m; m = m->msg_next) {
++					if ((unsigned long)m->msg_type <= limit) {
++						wanted = m->msg_type;
++						limit = (unsigned long)wanted - 1;
++						if (limit == 0) {
++							break;
++						}
++					}
++				}
++			}
+ 
+ 			previous = NULL;
+ 			prev = &(msqptr->u.msg_first);
+ 			while ((msghdr = *prev) != NULL) {
+-				/*
+-				 * Is this message's type an exact match or is
+-				 * this message's type less than or equal to
+-				 * the absolute value of a negative msgtyp?
+-				 * Note that the second half of this test can
+-				 * NEVER be true if msgtyp is positive since
+-				 * msg_type is always positive!
+-				 */
+-
+-				if (msgtyp == msghdr->msg_type ||
+-				    msghdr->msg_type <= -msgtyp) {
++				if ((msgtyp > 0 && (msgflg & DREAMY_MSG_EXCEPT)) ?
++				    wanted != msghdr->msg_type : wanted == msghdr->msg_type) {
+ #ifdef MSG_DEBUG_OK
+ 					printf("found message type %ld, requested %ld\n",
+ 					    msghdr->msg_type, msgtyp);

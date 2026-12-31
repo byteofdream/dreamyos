@@ -1,0 +1,216 @@
+From 39ea00082115cfb34b383141d494dc6cb40f96ed Mon Sep 17 00:00:00 2001
+Date: Wed, 28 Oct 2026 15:29:32 +0300
+Subject: [PATCH] prismxnu: warn instead of panic on hybrid Intel P/E core
+ topology
+
+x86_validate_topology() enforces a symmetric model: nLCoresPerDie,
+nLThreadsPerDie, nLDiesPerPackage, ... must match what ACPI/CPUID reported.
+Intel's hybrid parts (Alder Lake and later) have two kinds of core whose
+counts do not fit that model, so the function panics on machines that boot
+perfectly well -- and it panics before there is a console or a panic log to
+say why, which on a serial-less board looks like a hang.
+
+Report the mismatches (serial console, and the video console once it is up)
+and keep going; only the pointer-consistency checks still stop the walk,
+and they stop it with a message instead of a panic -- the code right after
+each of them dereferences the pointer that was just rejected, so a warning
+alone would fault on a broken link.
+---
+ osfmk/i386/cpu_threads.c | 64 ++++++++++++++++++++++++++++------------
+ 1 file changed, 45 insertions(+), 19 deletions(-)
+
+diff --git a/osfmk/i386/cpu_threads.c b/osfmk/i386/cpu_threads.c
+index 8fc92ea..cfd1ae6 100644
+--- a/osfmk/i386/cpu_threads.c
++++ b/osfmk/i386/cpu_threads.c
+@@ -1016,7 +1016,31 @@ cpu_thread_halt(void)
+ /*
+  * Validates that the topology was built correctly.  Must be called only
+  * after the complete topology is built and no other changes are being made.
++ *
++ * prismxnu: this tree is booted on Intel parts with hybrid P/E cores (Alder
++ * Lake and its descendants).  Their ACPI/CPUID topology does not fit the
++ * symmetric model this function was written to enforce -- e.g. the core
++ * counts per die/package come out differently for the two kinds of core --
++ * so its panics fire on machines that are otherwise perfectly usable, and
++ * *before* there is any console or panic log to say why.  Report every
++ * mismatch (on the serial console and, via the video console, on a
++ * serial-less board) but do not take the machine down for it: the rest of
++ * the scheduler brings the CPUs up fine.
++ */
++#define X86_TOPO_PROBLEM(fmt, ...) \
++	kprintf("x86_validate_topology: " fmt "\n", ##__VA_ARGS__)
++/*
++ * The pointer-consistency checks below are immediately followed by code that
++ * dereferences the pointer they just rejected, so they cannot simply warn:
++ * a broken link would turn into a NULL/foreign-pointer fault instead of a
++ * message.  Stop validating (but not the machine) and let the boot continue.
+  */
++#define X86_TOPO_ABORT(fmt, ...) \
++	do { \
++	        X86_TOPO_PROBLEM(fmt, ##__VA_ARGS__); \
++	        return; \
++	} while (0)
++
+ void
+ x86_validate_topology(void)
+ {
+@@ -1040,7 +1064,7 @@ x86_validate_topology(void)
+ 	 */
+ 	nCPUs = topoParms.nPackages * topoParms.nLThreadsPerPackage;
+ 	if (nCPUs != real_ncpus) {
+-		panic("x86_validate_topology() %d threads but %d registered from MADT",
++		X86_TOPO_PROBLEM("x86_validate_topology() %d threads but %d registered from MADT",
+ 		    nCPUs, real_ncpus);
+ 	}
+ 
+@@ -1053,11 +1077,11 @@ x86_validate_topology(void)
+ 		die = pkg->dies;
+ 		while (die != NULL) {
+ 			if (die->package == NULL) {
+-				panic("Die(%d)->package is NULL",
++				X86_TOPO_ABORT("Die(%d)->package is NULL",
+ 				    die->pdie_num);
+ 			}
+ 			if (die->package != pkg) {
+-				panic("Die %d points to package %d, should be %d",
++				X86_TOPO_ABORT("Die %d points to package %d, should be %d",
+ 				    die->pdie_num, die->package->lpkg_num, pkg->lpkg_num);
+ 			}
+ 
+@@ -1072,11 +1096,11 @@ x86_validate_topology(void)
+ 			core = die->cores;
+ 			while (core != NULL) {
+ 				if (core->die == NULL) {
+-					panic("Core(%d)->die is NULL",
++					X86_TOPO_ABORT("Core(%d)->die is NULL",
+ 					    core->pcore_num);
+ 				}
+ 				if (core->die != die) {
+-					panic("Core %d points to die %d, should be %d",
++					X86_TOPO_ABORT("Core %d points to die %d, should be %d",
+ 					    core->pcore_num, core->die->pdie_num, die->pdie_num);
+ 				}
+ 				nCores += 1;
+@@ -1086,7 +1110,7 @@ x86_validate_topology(void)
+ 			TOPO_DBG("\n");
+ 
+ 			if (nCores != topoParms.nLCoresPerDie) {
+-				panic("Should have %d Cores, but only found %d for Die %d",
++				X86_TOPO_PROBLEM("Should have %d Cores, but only found %d for Die %d",
+ 				    topoParms.nLCoresPerDie, nCores, die->pdie_num);
+ 			}
+ 
+@@ -1098,11 +1122,11 @@ x86_validate_topology(void)
+ 			lcpu = die->lcpus;
+ 			while (lcpu != NULL) {
+ 				if (lcpu->die == NULL) {
+-					panic("CPU(%d)->die is NULL",
++					X86_TOPO_ABORT("CPU(%d)->die is NULL",
+ 					    lcpu->cpu_num);
+ 				}
+ 				if (lcpu->die != die) {
+-					panic("CPU %d points to die %d, should be %d",
++					X86_TOPO_ABORT("CPU %d points to die %d, should be %d",
+ 					    lcpu->cpu_num, lcpu->die->pdie_num, die->pdie_num);
+ 				}
+ 				nCPUs += 1;
+@@ -1112,7 +1136,7 @@ x86_validate_topology(void)
+ 			TOPO_DBG("\n");
+ 
+ 			if (nCPUs != topoParms.nLThreadsPerDie) {
+-				panic("Should have %d Threads, but only found %d for Die %d",
++				X86_TOPO_PROBLEM("Should have %d Threads, but only found %d for Die %d",
+ 				    topoParms.nLThreadsPerDie, nCPUs, die->pdie_num);
+ 			}
+ 
+@@ -1121,7 +1145,7 @@ x86_validate_topology(void)
+ 		}
+ 
+ 		if (nDies != topoParms.nLDiesPerPackage) {
+-			panic("Should have %d Dies, but only found %d for package %d",
++			X86_TOPO_PROBLEM("Should have %d Dies, but only found %d for package %d",
+ 			    topoParms.nLDiesPerPackage, nDies, pkg->lpkg_num);
+ 		}
+ 
+@@ -1132,11 +1156,11 @@ x86_validate_topology(void)
+ 		core = pkg->cores;
+ 		while (core != NULL) {
+ 			if (core->package == NULL) {
+-				panic("Core(%d)->package is NULL",
++				X86_TOPO_ABORT("Core(%d)->package is NULL",
+ 				    core->pcore_num);
+ 			}
+ 			if (core->package != pkg) {
+-				panic("Core %d points to package %d, should be %d",
++				X86_TOPO_ABORT("Core %d points to package %d, should be %d",
+ 				    core->pcore_num, core->package->lpkg_num, pkg->lpkg_num);
+ 			}
+ 			TOPO_DBG("Core(%d)->package %d\n",
+@@ -1150,11 +1174,11 @@ x86_validate_topology(void)
+ 			TOPO_DBG("Core(%d)->lcpus: ", core->pcore_num);
+ 			while (lcpu != NULL) {
+ 				if (lcpu->core == NULL) {
+-					panic("CPU(%d)->core is NULL",
++					X86_TOPO_ABORT("CPU(%d)->core is NULL",
+ 					    lcpu->cpu_num);
+ 				}
+ 				if (lcpu->core != core) {
+-					panic("CPU %d points to core %d, should be %d",
++					X86_TOPO_ABORT("CPU %d points to core %d, should be %d",
+ 					    lcpu->cpu_num, lcpu->core->pcore_num, core->pcore_num);
+ 				}
+ 				TOPO_DBG("%d ", lcpu->cpu_num);
+@@ -1164,7 +1188,7 @@ x86_validate_topology(void)
+ 			TOPO_DBG("\n");
+ 
+ 			if (nCPUs != topoParms.nLThreadsPerCore) {
+-				panic("Should have %d Threads, but only found %d for Core %d",
++				X86_TOPO_PROBLEM("Should have %d Threads, but only found %d for Core %d",
+ 				    topoParms.nLThreadsPerCore, nCPUs, core->pcore_num);
+ 			}
+ 			nCores += 1;
+@@ -1172,7 +1196,7 @@ x86_validate_topology(void)
+ 		}
+ 
+ 		if (nCores != topoParms.nLCoresPerPackage) {
+-			panic("Should have %d Cores, but only found %d for package %d",
++			X86_TOPO_PROBLEM("Should have %d Cores, but only found %d for package %d",
+ 			    topoParms.nLCoresPerPackage, nCores, pkg->lpkg_num);
+ 		}
+ 
+@@ -1183,11 +1207,11 @@ x86_validate_topology(void)
+ 		lcpu = pkg->lcpus;
+ 		while (lcpu != NULL) {
+ 			if (lcpu->package == NULL) {
+-				panic("CPU(%d)->package is NULL",
++				X86_TOPO_ABORT("CPU(%d)->package is NULL",
+ 				    lcpu->cpu_num);
+ 			}
+ 			if (lcpu->package != pkg) {
+-				panic("CPU %d points to package %d, should be %d",
++				X86_TOPO_ABORT("CPU %d points to package %d, should be %d",
+ 				    lcpu->cpu_num, lcpu->package->lpkg_num, pkg->lpkg_num);
+ 			}
+ 			TOPO_DBG("CPU(%d)->package %d\n",
+@@ -1197,7 +1221,7 @@ x86_validate_topology(void)
+ 		}
+ 
+ 		if (nCPUs != topoParms.nLThreadsPerPackage) {
+-			panic("Should have %d Threads, but only found %d for package %d",
++			X86_TOPO_PROBLEM("Should have %d Threads, but only found %d for package %d",
+ 			    topoParms.nLThreadsPerPackage, nCPUs, pkg->lpkg_num);
+ 		}
+ 
+@@ -1205,6 +1229,8 @@ x86_validate_topology(void)
+ 	}
+ }
+ 
++#undef X86_TOPO_PROBLEM
++
+ /*
+  * Prints out the topology
+  */
+-- 
+2.56.0
+

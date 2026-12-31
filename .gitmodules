@@ -1,0 +1,3 @@
+[submodule "xnu-loader"]
+	path = xnu-loader
+	url = https://github.com/byteofdream/xnu-loader.git

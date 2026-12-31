@@ -1,0 +1,38 @@
+Honor the CPUID.15H crystal frequency when EFI omits ARTFrequency.
+
+diff --git a/osfmk/i386/tsc.c b/osfmk/i386/tsc.c
+--- a/osfmk/i386/tsc.c
++++ b/osfmk/i386/tsc.c
+@@ -189,7 +189,23 @@
+ 		uint64_t         M = (uint64_t) tsc_leafp->denominator;
+ 		uint64_t         refFreq;
+ 
++		/* A denominator of one is valid. A missing ratio requires the
++		 * loader's measured TSC frequency, not a guessed multiplier. */
++		if (N == 0 || M == 0) {
++			tscFreq = EFI_get_frequency("TSCFrequency");
++			busFreq = tscFreq;
++			break;
++		}
++
+ 		refFreq = EFI_get_frequency("ARTFrequency");
++		if (refFreq == 0 && infop->cpuid_max_basic >= 0x15) {
++			/* Newer Intel parts can report a different crystal frequency
++			 * in Hz, e.g. 38.4 MHz on Alder Lake. Re-read the leaf to keep
++			 * the exported i386_cpu_info_t layout unchanged. */
++			uint32_t reg[4];
++			do_cpuid(0x15, reg);
++			refFreq = reg[ecx];
++		}
+ 		if (refFreq == 0) {
+ 			/*
+ 			 * Intel Scalable Processor (Xeon-SP) CPUs use a different
+@@ -208,8 +224,6 @@
+ 			}
+ 		}
+ 
+-		assert(N != 0);
+-		assert(M != 1);
+ 		tscFreq = refFreq * N / M;
+ 		busFreq = tscFreq;              /* bus is APIC frequency */
+ 

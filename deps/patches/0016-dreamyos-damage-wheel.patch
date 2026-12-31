@@ -1,0 +1,155 @@
+--- a/bsd/dev/i386/km.c
++++ b/bsd/dev/i386/km.c
+@@ -208,6 +208,10 @@
+ struct dreamy_screen { unsigned width, height; };
+ struct dreamy_frame { unsigned long pixels; unsigned width, height; };
+ struct dreamy_mouse { int x, y; unsigned buttons, seen; };
++struct dreamy_rect { struct dreamy_frame frame; unsigned x, y; };
++struct dreamy_pointer { struct dreamy_mouse mouse; unsigned wheel; };
++#define DREAMY_RECT    0x80184405u
++#define DREAMY_POINTER 0x40144406u
+ #define DREAMY_MOUSE  0x40104404u
+ #define DREAMY_SCREEN 0x40084401u
+ #define DREAMY_BLIT   0x80104402u
+@@ -215,9 +219,9 @@
+ #endif
+ 
+ extern struct vc_info vinfo;
+-extern int prism_mouse_state(int *, int *, unsigned int *);
++extern int prism_mouse_state(int *, int *, unsigned int *, unsigned int *);
+ 
+-/* Only the root console may present full XRGB8888 frames. Never expose
++/* Only the root console may present XRGB8888 frames or rectangles. Never expose
+  * physical addresses or map any kernel pages into the compositor. */
+ static int
+ dreamy_display(u_long cmd, caddr_t data, proc_t p)
+@@ -225,9 +229,11 @@
+ 	if (proc_suser(p)) {
+ 		return EPERM;
+ 	}
+-	if (cmd == DREAMY_MOUSE) {
++	if (cmd == DREAMY_MOUSE || cmd == DREAMY_POINTER) {
+ 		struct dreamy_mouse *mouse = (void *)data;
+-		mouse->seen = prism_mouse_state(&mouse->x, &mouse->y, &mouse->buttons);
++		struct dreamy_pointer *pointer = (void *)data;
++		mouse->seen = prism_mouse_state(&mouse->x, &mouse->y, &mouse->buttons,
++		    cmd == DREAMY_POINTER ? &pointer->wheel : NULL);
+ 		return 0;
+ 	}
+ 	if (cmd == DREAMY_TEXT) {
+@@ -245,7 +251,17 @@
+ 		return 0;
+ 	}
+ 	const struct dreamy_frame *frame = (void *)data;
+-	if (frame->width != vinfo.v_width || frame->height != vinfo.v_height) {
++	unsigned left = 0, top = 0;
++	if (cmd == DREAMY_RECT) {
++		const struct dreamy_rect *rect = (void *)data;
++		left = rect->x;
++		top = rect->y;
++		if (left >= vinfo.v_width || top >= vinfo.v_height ||
++		    !frame->width || !frame->height ||
++		    frame->width > vinfo.v_width - left || frame->height > vinfo.v_height - top) {
++			return EINVAL;
++		}
++	} else if (frame->width != vinfo.v_width || frame->height != vinfo.v_height) {
+ 		return EINVAL;
+ 	}
+ 	unsigned long stride = frame->width * 4UL;
+@@ -255,7 +271,7 @@
+ 	vc_live_output = FALSE;
+ 	for (unsigned y = 0; y < frame->height; ++y) {
+ 		int error = copyin(frame->pixels + y * stride,
+-		    (void *)(vinfo.v_baseaddr + y * (unsigned long)vinfo.v_rowbytes), stride);
++		    (void *)(vinfo.v_baseaddr + (top + y) * (unsigned long)vinfo.v_rowbytes + left * 4UL), stride);
+ 		if (error) {
+ 			vc_live_output = TRUE;
+ 			return error;
+@@ -271,7 +287,8 @@
+ 	struct tty *tp = km_tty[minor(dev)];
+ 	struct winsize *wp;
+ 
+-	if (cmd == DREAMY_SCREEN || cmd == DREAMY_BLIT || cmd == DREAMY_MOUSE || cmd == DREAMY_TEXT) {
++	if (cmd == DREAMY_SCREEN || cmd == DREAMY_BLIT || cmd == DREAMY_MOUSE ||
++	    cmd == DREAMY_TEXT || cmd == DREAMY_RECT || cmd == DREAMY_POINTER) {
+ 		return dreamy_display(cmd, data, p);
+ 	}
+ 	tty_lock(tp);
+--- a/osfmk/i386/prism_xhci.c
++++ b/osfmk/i386/prism_xhci.c
+@@ -617,6 +617,7 @@
+ static int32_t     xhci_mouse_y;
+ static uint8_t     xhci_mouse_buttons;
+ static uint8_t     xhci_mouse_seen;
++static uint32_t    xhci_wheel;
+ 
+ static int xhci_cmd(xhci_ctrl_t *c, uint32_t type, uint32_t slot,
+     uint32_t ep, uint64_t param, uint32_t flags, uint32_t *out_cc,
+@@ -2232,6 +2233,7 @@
+ 
+ 	dev_class = buf[4];
+ 	dev_proto = buf[6];
++	int qemu_hid = buf[8] == 0x27 && buf[9] == 6 && buf[10] == 1 && !buf[11];
+ 
+ 	xhci_log("xhci: device %04x:%04x class %u/%u/%u on %s\n",
+ 	    buf[8] | (buf[9] << 8), buf[10] | (buf[11] << 8),
+@@ -2446,8 +2448,9 @@
+ 			    xhci_int_interval(speed, mouse_ep_interval);
+ 			d->hid_iface = (uint8_t)mouse_iface;
+ 
+-			/* Boot protocol and no idle reports. */
+-			(void)xhci_control(d, 0x21, 0x0b, 0x0000,
++			/* QEMU's four-byte mouse report adds the wheel. Other mice
++			 * keep the standard boot layout without any report IDs. */
++			(void)xhci_control(d, 0x21, 0x0b, qemu_hid && mouse_ep_mps == 4,
+ 			    (uint16_t)mouse_iface, 0);
+ 			(void)xhci_control(d, 0x21, 0x0a, 0x0000,
+ 			    (uint16_t)mouse_iface, 0);
+@@ -2676,6 +2679,13 @@
+ static void
+ xhci_emit_key(uint8_t usage, uint8_t mod, int shift, int caps)
+ {
++	if (usage == 0x4b || usage == 0x4e) {
++		cons_cinput(0x1b);
++		cons_cinput('[');
++		cons_cinput(usage == 0x4b ? '5' : '6');
++		cons_cinput('~');
++		return;
++	}
+ 	if (usage >= 0x4f && usage <= 0x52) {
+ 		cons_cinput(0x1b);
+ 		cons_cinput('[');
+@@ -2787,6 +2797,9 @@
+ 	xhci_mouse_x = d->mouse_x;
+ 	xhci_mouse_y = d->mouse_y;
+ 	xhci_mouse_buttons = btn;
++	if (len >= 4) {
++		xhci_wheel += (int8_t)rep[3];
++	}
+ 	xhci_mouse_seen = 1;
+ 
+ 	if (pressed != 0) {
+@@ -3297,8 +3310,11 @@
+ /* ------------------------------------------------------------------ */
+ 
+ int
+-prism_mouse_state(int *x, int *y, unsigned int *buttons)
++prism_mouse_state(int *x, int *y, unsigned int *buttons, unsigned int *wheel)
+ {
++	if (wheel != NULL) {
++		*wheel = xhci_wheel;
++	}
+ 	if (x != NULL) {
+ 		*x = xhci_mouse_x;
+ 	}
+--- a/osfmk/i386/prism_xhci.h
++++ b/osfmk/i386/prism_xhci.h
+@@ -28,7 +28,7 @@
+  * Read the last mouse position and button state.  Returns 1 once a mouse
+  * has been seen, 0 if none was found; any pointer may be NULL.
+  */
+-int prism_mouse_state(int *x, int *y, unsigned int *buttons);
++int prism_mouse_state(int *x, int *y, unsigned int *buttons, unsigned int *wheel);
+ 
+ __END_DECLS
+ 

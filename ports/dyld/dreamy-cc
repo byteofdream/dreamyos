@@ -1,0 +1,29 @@
+#!/bin/bash
+# Cross-build C programs with the guest's musl ABI and Mach-O file format.
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+work=$repo/BUILD/graphics
+if [[ -d ${1:-} ]]; then
+    work=$(cd "$1" && pwd)
+    shift
+fi
+clang=$repo/deps/llvm14/bin/clang
+if [[ ! -f $work/dyld/libSystem.tbd || ! -f $work/musl/include/stdio.h ]]; then
+    echo "dreamy-cc: run ports/musl/build.sh and ports/dyld/build.sh for $work first" >&2
+    exit 1
+fi
+link=yes
+pic=-fPIE
+for arg do
+    case "$arg" in
+        -c|-S|-E|-fsyntax-only|-M|-MM) link=no ;;
+        -shared|-dynamiclib) pic=-fPIC ;;
+    esac
+done
+if [[ $link == yes ]]; then
+    set -- "$@" -nostdlib --ld-path="$repo/deps/host/bin/ld64" \
+        -Wl,-Z -L"$work/dyld" -lSystem
+fi
+exec "$clang" -target x86_64-apple-macos12.3 -D__dreamyOS__=1 \
+    -nostdinc -isystem "$work/musl/include" -isystem "$("$clang" -print-resource-dir)/include" \
+    "$pic" -fno-stack-protector -fno-builtin "$@"

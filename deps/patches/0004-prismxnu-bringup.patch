@@ -1,0 +1,1692 @@
+In-kernel bring-up: a platform expert that provides RTC/NVRAM/CPU, and the
+stubs the kext-free boot path needs.
+
+xnu-8020.101.4 has no built-in IOPlatformExpert for x86_64.  The open-source
+tree ships only the abstract IODTPlatformExpert and the catch-all
+IOPanicPlatform, which panics with
+
+    Unable to find driver for this platform: "ACPI".
+
+That expert is AppleACPIPlatformExpert, part of the closed-source
+AppleACPIPlatform.kext.  Rather than prelink a kext (which needs Apple's
+kcgen/kmutil), link a small expert straight into the kernel and match it
+through the built-in personality table gIOKernelConfigTables - the same
+mechanism the kernel already uses for IOPanicPlatform.
+
+  iokit/Kernel/prismPlatformExpert.cpp   new: subclass of IODTPlatformExpert.
+      It performs the part of AppleACPIPlatform's job that a kext-free kernel
+      still needs, so that IOKitInitializeTime() (bsd_init.c -> IOStartIOKit.cpp)
+      does not block for 30 s on each of IORTC and IONVRAM:
+      - start()        registers the pthread stub table (below), registers the
+                       ACPI MADT logical processors with the scheduler and
+                       brings them online, then publishes the count with
+                       ml_set_max_cpus().  This is the job of the closed-source
+                       AppleACPICPU driver.  The kernel already has the whole MP
+                       implementation (smp_init(), cpu_topology_sort(),
+                       intel_startCPU(), the INIT-SIPI trampoline and the pstart
+                       slave entry) but nothing on x86 calls
+                       ml_processor_register(); with it, "-smp N" really yields
+                       N schedulable CPUs.  Without ml_set_max_cpus() the kernel
+                       blocks forever in ml_wait_max_cpus(), which
+                       PE_lockdown_iokit() calls before bsd_init().
+      - a prismCPU     minimal concrete IOCPU.  iokit/Kernel/IOCPU.cpp's
+                       PE_cpu_machine_init() OSDynamicCast()s the cpu_id_t to an
+                       IOCPU and calls initCPU(), so a bare APIC id will not do.
+                       AppleACPICPU supplies that object on real Macs.
+      - a prismIOResourcesClient, a do-nothing IOService whose personality has
+                       IOProviderClass = IOResources.  The IOResources service
+                       records the resources published to it in the
+                       "IOResourceMatched" property only while it has at least
+                       one match (IOService::doServiceMatch() computes the
+                       property inside its "matches->getCount()" arm), and the
+                       personality catalogue is keyed by IOProviderClass, so a
+                       kext-free kernel never populates that property.  Without
+                       it IOFindBSDRoot() (iokit/bsddev/IOKitBSDInit.cpp) blocks
+                       for its whole 30-second timeout waiting for the "IOBSD"
+                       resource there - on real Macs some kext provides the
+                       match.  This is what removes the last 30 s stall in the
+                       boot log, between the stf0 ifnet_attach line and "!BSD"
+                       (which is the timeout's error path and no longer runs).
+      - an IORTC (prismRTClock) over the MC146818/CMOS clock in I/O ports
+                       0x70/0x71, published as the "IORTC" resource, plus
+                       getGMTTimeOfDay()/setGMTTimeOfDay() overrides so the
+                       calendar starts at wall-clock time.  The read/write
+                       algorithm follows Linux drivers/rtc/rtc-mc146818-lib.c
+                       (mc146818_avoid_UIP()/mc146818_get_time()); the century
+                       register index comes from the ACPI FADT, as in Linux
+                       drivers/rtc/rtc-cmos.c.
+      - a RAM-backed prismNVRAMController (IONVRAMController) holding a
+                       synthesized Open Firmware/CHRP image, handed to the
+                       IODTNVRAM on /options and published as the "IONVRAM"
+                       resource.  The image is also exposed on /chosen as
+                       nvram-bank-size/nvram-proxy-data, which is where a real
+                       boot.efi passes the EFI variable store.  IODTNVRAM is
+                       published via IOPlatformExpert::publishNVRAM() and is
+                       parsed by IONVRAMCHRPHandler.
+      - the platform UUID is published from /options "platform-uuid" (or the
+                       /efi/platform "system-id" hardware UUID) directly.
+                       IOPlatformExpert::registerNVRAMController() would instead
+                       call publishPlatformUUIDAndSerial() ->
+                       generatePlatformUUID(), whose SHA-1 comes from the closed
+                       corecrypto kext (g_crypto_funcs == NULL here) and faults.
+      - configure()    runs IOPlatformExpert::configure() but skips
+                       IODTPlatformExpert::processTopLevel(), which asserts
+                       that /options holds an IODTNVRAM (there is none on this
+                       path); start() does that work explicitly.
+      - deleteList()/excludeList() return NULL (nothing to delete or exclude).
+
+  iokit/conf/files.x86_64                compile IONVRAMController.cpp, the
+      base class of the NVRAM controller (upstream only builds it on arm).
+
+  osfmk/i386/acpi.c / acpi.h             add acpi_get_rtc_century(): read the
+      FADT "Century" field, the ACPI counterpart of Linux's
+      acpi_gbl_FADT.century consumed by the RTC driver.  Also add
+      acpi_get_cpu_apic_ids(): collect the local APIC IDs of the enabled
+      processors from the MADT, which the platform expert feeds to
+      ml_processor_register().
+
+  iokit/KernelConfigTables.cpp           add the prismPlatformExpert
+      personality (IONameMatch = ACPI, score 10000) ahead of IOPanicPlatform,
+      and the prismIOResourcesClient personality (IOProviderClass =
+      IOResources) that makes IOService populate IOResources'
+      "IOResourceMatched" property.  Note: OSUnserialize requires ',' between
+      array elements.
+
+  iokit/conf/files                       compile the new file.
+
+  bsd/pthread/pthread_stub.c             new: bsd_init() -> pthread_init()
+      panics unless the pthread kext has registered its function table
+      (com.apple.kec.pthread).  Register a do-nothing table instead so
+      bsd_init() can finish; the pthread syscalls are not used in bring-up.
+
+  bsd/conf/files                         compile the new file.
+
+  osfmk/prng/prng_random.c               read_random() dereferenced
+      prng_funcs, which is installed by register_and_init_prng() from the
+      corecrypto kext.  Fall back to the early DRBG (read_erandom()) when the
+      kernel PRNG is not ready.  Likewise random_cpu_init(), which
+      ml_processor_register() calls for every application processor, panicked
+      when the PRNG had not been installed; make it a no-op in that case.
+
+  libkern/crypto/corecrypto_aes.c        the AES modes live in the corecrypto
+      kext; g_crypto_funcs is NULL without it.  tcp_init() -> tcp_tfo_init()
+      calls aes_encrypt_key128() at boot and faulted on the NULL table.  Return
+      aes_error when g_crypto_funcs is NULL; nothing in the boot path actually
+      encrypts with AES.
+
+With these, the kernel boots through ACPI, KASLR, VM/pmap/zone/kalloc, the EFI
+runtime, x2APIC, kernel_task, IOKit, platform expert selection, spaces,
+mbinit, the network stack (DLIL/Skywalk self-tests) and all of bsd_init(), then
+reaches vfs_mountroot() and waits for a root device - which needs the closed
+storage and filesystem kexts.  See README.md (Booting / Caveats).
+diff --git a/bsd/conf/files b/bsd/conf/files
+index b21b6ea..b78c73d 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -417,6 +417,7 @@ bsd/security/audit/audit_syscalls.c		standard
+ bsd/security/audit/audit_worker.c		optional config_audit
+ 
+ bsd/pthread/pthread_shims.c		standard
++bsd/pthread/pthread_stub.c		standard
+ bsd/pthread/pthread_priority.c		standard
+ bsd/pthread/pthread_workqueue.c		standard
+ 
+diff --git a/bsd/pthread/pthread_stub.c b/bsd/pthread/pthread_stub.c
+new file mode 100644
+index 0000000..7a07547
+--- /dev/null
++++ b/bsd/pthread/pthread_stub.c
+@@ -0,0 +1,59 @@
++/*
++ * pthread_stub.c - a do-nothing pthread function table for a kernel that is
++ * booted without the pthread kext (com.apple.kec.pthread).
++ *
++ * bsd_init() calls pthread_init() (bsd/pthread/pthread_shims.c), which panics
++ * if the pthread kext has not registered its function table:
++ *
++ *	panic: pthread kernel extension not loaded (function table is NULL).
++ *
++ * The kext normally calls pthread_kext_register() when it loads.  For the
++ * kext-free bring-up of this port, register a table whose entry points are
++ * stubs instead: enough for the kernel to finish bsd_init(), and the pthread
++ * syscalls (bsdthread_*, psynch_*) simply report ENOTSUP.
++ *
++ * Nothing here makes user-space threads work; it only removes the kext
++ * dependency from the kernel's own startup path.
++ */
++#include <kern/kern_types.h>
++#include <kern/thread.h>
++#include <sys/param.h>
++#include <sys/errno.h>
++#include <sys/pthread_shims.h>
++#include <sys/proc_internal.h>
++
++extern void pthread_kext_register(pthread_functions_t fns,
++    pthread_callbacks_t * callbacks);
++
++static void
++pthread_stub_init(void)
++{
++}
++
++static void
++pthread_stub_proc_hashinit(proc_t p)
++{
++	(void)p;
++}
++
++static void
++pthread_stub_proc_hashdelete(proc_t p)
++{
++	(void)p;
++}
++
++static const struct pthread_functions_s pthread_functions_stub = {
++	.version = PTHREAD_FUNCTIONS_TABLE_VERSION,
++
++	.pthread_init        = pthread_stub_init,
++	.pth_proc_hashinit   = pthread_stub_proc_hashinit,
++	.pth_proc_hashdelete = pthread_stub_proc_hashdelete,
++};
++
++void
++pthread_kext_stub_register(void)
++{
++	pthread_callbacks_t callbacks = NULL;
++
++	pthread_kext_register(&pthread_functions_stub, &callbacks);
++}
+diff --git a/iokit/Kernel/prismPlatformExpert.cpp b/iokit/Kernel/prismPlatformExpert.cpp
+new file mode 100644
+index 0000000..f88879b
+--- /dev/null
++++ b/iokit/Kernel/prismPlatformExpert.cpp
+@@ -0,0 +1,1041 @@
++/*
++ * prismPlatformExpert - x86_64 IOPlatformExpert for prismxnu.
++ *
++ * Apple's x86_64 platform expert is AppleACPIPlatformExpert, part of the
++ * closed-source AppleACPIPlatform.kext.  Without any platform expert, IOKit's
++ * catch-all driver IOPanicPlatform matches the root nub and the kernel panics:
++ *
++ *	Unable to find driver for this platform: "ACPI".
++ *
++ * This class fills that hole for a kernel booted from a kernel collection with
++ * no kexts.  It is linked into the kernel itself and matched through
++ * gIOKernelConfigTables (next to IOPanicPlatform), so it needs no prelinked
++ * kext, no KPI export and no symbol machinery.
++ *
++ * It subclasses IODTPlatformExpert, which already knows how to walk the device
++ * tree the bootloader supplies and to answer name/model queries from
++ * "compatible"/"model".  On top of that it provides the pieces that the closed
++ * AppleACPIPlatform normally publishes, and that the kext-free kernel would
++ * otherwise wait 30 seconds for in IOKitInitializeTime() (see
++ * iokit/Kernel/IOStartIOKit.cpp):
++ *
++ *   - a CMOS/MC146818 real-time clock, published as the "IORTC" resource, and
++ *     used to override getGMTTimeOfDay()/setGMTTimeOfDay() so the kernel
++ *     calendar starts at the actual wall-clock time instead of 1970;
++ *   - a RAM-backed IONVRAMController wired into an IODTNVRAM on /options,
++ *     published as the "IONVRAM" resource;
++ *   - the logical processors discovered in the ACPI MADT: they are registered
++ *     with the scheduler and brought online with the kernel's own INIT-SIPI
++ *     path, the way the closed-source ACPI platform driver normally does it.
++ *
++ * The RTC algorithm follows Linux's drivers/rtc/rtc-mc146818-lib.c
++ * (mc146818_avoid_UIP()/mc146818_get_time()) and the century register comes
++ * from the ACPI FADT, as in Linux's drivers/rtc/rtc-cmos.c.  The NVRAM image
++ * uses the Open Firmware/CHRP layout that IODTNVRAM's IONVRAMCHRPHandler
++ * expects.
++ */
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IODeviceTreeSupport.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOCPU.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IONVRAM.h>
++#include <IOKit/nvram/IONVRAMController.h>
++#include <IOKit/rtc/IORTCController.h>
++
++#include <uuid/uuid.h>
++
++#include <libkern/c++/OSData.h>
++
++#include <i386/machine_routines.h>
++#include <i386/mp.h>
++
++extern "C" void pthread_kext_stub_register(void);
++/*
++ * osfmk/i386/acpi.c and osfmk/i386/lapic.c.  Their headers (i386/acpi.h,
++ * i386/lapic.h) are not exported to the iokit component, and the ones that are
++ * (i386/mp.h, i386/machine_routines.h) are the only osfmk headers wrapped in
++ * __BEGIN_DECLS, so declare these with C linkage by hand.
++ */
++extern "C" uint8_t acpi_get_rtc_century(void);
++extern "C" uint32_t acpi_get_cpu_apic_ids(uint32_t *apic_ids, uint32_t max_ids);
++extern "C" uint32_t lapic_safe_apicid(void);
++
++/* ------------------------------------------------------------------------ */
++/* CMOS / MC146818 real-time clock                                          */
++/* ------------------------------------------------------------------------ */
++
++#define CMOS_INDEX_PORT         0x70
++#define CMOS_DATA_PORT          0x71
++
++#define CMOS_REG_SECONDS        0x00
++#define CMOS_REG_MINUTES        0x02
++#define CMOS_REG_HOURS          0x04
++#define CMOS_REG_DAY            0x07
++#define CMOS_REG_MONTH          0x08
++#define CMOS_REG_YEAR           0x09
++#define CMOS_REG_STATUS_A       0x0A
++#define CMOS_REG_STATUS_B       0x0B
++
++#define CMOS_STATUS_A_UIP       0x80
++#define CMOS_STATUS_B_24HOUR    0x02
++#define CMOS_STATUS_B_BINARY    0x04
++
++static inline uint8_t
++prism_cmos_read(uint8_t reg)
++{
++	ml_port_io_write8(CMOS_INDEX_PORT, reg);
++	return ml_port_io_read8(CMOS_DATA_PORT);
++}
++
++static inline void
++prism_cmos_write(uint8_t reg, uint8_t value)
++{
++	ml_port_io_write8(CMOS_INDEX_PORT, reg);
++	ml_port_io_write8(CMOS_DATA_PORT, value);
++}
++
++/* Decode a BCD register unless the RTC is in binary mode. */
++static inline int
++prism_cmos_decode(uint8_t value, bool binary)
++{
++	return binary ? value : (value & 0x0f) + ((value >> 4) * 10);
++}
++
++static inline uint8_t
++prism_cmos_encode(int value, bool binary)
++{
++	return binary ? (uint8_t)value :
++	       (uint8_t)(((value / 10) << 4) | (value % 10));
++}
++
++/*
++ * Days since 1970-01-01 for a Gregorian date.  Howard Hinnant's
++ * "days_from_civil" algorithm, valid for the RTC's whole range.
++ */
++static int64_t
++prism_days_from_civil(int year, unsigned month, unsigned day)
++{
++	int64_t y = year - (month <= 2);
++	int64_t era = (y >= 0 ? y : y - 399) / 400;
++	unsigned yoe = (unsigned)(y - era * 400);
++	unsigned doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
++	unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
++
++	return era * 146097 + (int64_t)doe - 719468;
++}
++
++/* Inverse of prism_days_from_civil(). */
++static void
++prism_civil_from_days(int64_t days, int *year, unsigned *month, unsigned *day)
++{
++	int64_t z = days + 719468;
++	int64_t era = (z >= 0 ? z : z - 146096) / 146097;
++	unsigned doe = (unsigned)(z - era * 146097);
++	unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
++	int64_t y = (int64_t)yoe + era * 400;
++	unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
++	unsigned mp = (5 * doy + 2) / 153;
++	unsigned d = doy - (153 * mp + 2) / 5 + 1;
++	unsigned m = mp < 10 ? mp + 3 : mp - 9;
++
++	*year = (int)(y + (m <= 2));
++	*month = m;
++	*day = d;
++}
++
++/*
++ * Take a coherent snapshot of the RTC.  The update-in-progress (UIP) bit is
++ * set for ~2ms every second, while the registers are in flux; poll it out and
++ * then require the seconds register to be stable across the whole read, the
++ * same way Linux's mc146818_avoid_UIP() does.
++ */
++static bool
++prism_cmos_read_time(int *year, int *month, int *day,
++    int *hour, int *minute, int *second)
++{
++	uint8_t century_register = acpi_get_rtc_century();
++	uint8_t seconds, minutes, hours, mday, mon, yr, century = 0;
++	uint8_t status_b;
++	bool binary, is24;
++	int tries;
++
++	for (tries = 0; tries < 100; tries++) {
++		int spins = 10000;
++
++		while ((prism_cmos_read(CMOS_REG_STATUS_A) & CMOS_STATUS_A_UIP) &&
++		    --spins > 0) {
++			;
++		}
++
++		seconds = prism_cmos_read(CMOS_REG_SECONDS);
++		if (prism_cmos_read(CMOS_REG_STATUS_A) & CMOS_STATUS_A_UIP) {
++			continue;
++		}
++		if (seconds != prism_cmos_read(CMOS_REG_SECONDS)) {
++			continue;
++		}
++
++		minutes = prism_cmos_read(CMOS_REG_MINUTES);
++		hours = prism_cmos_read(CMOS_REG_HOURS);
++		mday = prism_cmos_read(CMOS_REG_DAY);
++		mon = prism_cmos_read(CMOS_REG_MONTH);
++		yr = prism_cmos_read(CMOS_REG_YEAR);
++		if (century_register != 0) {
++			century = prism_cmos_read(century_register);
++		}
++		status_b = prism_cmos_read(CMOS_REG_STATUS_B);
++
++		if (prism_cmos_read(CMOS_REG_STATUS_A) & CMOS_STATUS_A_UIP) {
++			continue;
++		}
++		if (seconds != prism_cmos_read(CMOS_REG_SECONDS)) {
++			continue;
++		}
++
++		binary = (status_b & CMOS_STATUS_B_BINARY) != 0;
++		is24 = (status_b & CMOS_STATUS_B_24HOUR) != 0;
++
++		*second = prism_cmos_decode(seconds, binary);
++		*minute = prism_cmos_decode(minutes, binary);
++		if (is24) {
++			*hour = prism_cmos_decode(hours, binary);
++		} else {
++			bool pm = (hours & 0x80) != 0;
++			int h = prism_cmos_decode(hours & 0x7f, binary);
++
++			if (h == 12) {
++				h = 0;          /* 12 AM/PM is 0/12 */
++			}
++			*hour = h + (pm ? 12 : 0);
++		}
++		*day = prism_cmos_decode(mday, binary);
++		*month = prism_cmos_decode(mon, binary);
++
++		/* This is Linux's century/two-digit-year handling. */
++		int tm_year = prism_cmos_decode(yr, binary);
++		if (century_register != 0) {
++			int c = prism_cmos_decode(century, binary);
++
++			if (c > 19) {
++				tm_year += (c - 19) * 100;
++			}
++		}
++		if (tm_year <= 69) {
++			tm_year += 100;
++		}
++		*year = 1900 + tm_year;
++
++		return true;
++	}
++
++	return false;
++}
++
++static int64_t
++prism_cmos_get_seconds(void)
++{
++	int year, month, day, hour, minute, second;
++
++	if (!prism_cmos_read_time(&year, &month, &day, &hour, &minute, &second)) {
++		return 0;
++	}
++
++	return prism_days_from_civil(year, (unsigned)month, (unsigned)day) *
++	       86400 + hour * 3600 + minute * 60 + second;
++}
++
++static void
++prism_cmos_set_seconds(int64_t secs)
++{
++	uint8_t century_register = acpi_get_rtc_century();
++	uint8_t status_b;
++	bool binary, is24;
++	int64_t days = secs / 86400;
++	int64_t rem = secs % 86400;
++	int year, hour, minute, second;
++	unsigned month, day;
++
++	if (rem < 0) {
++		rem += 86400;
++		days--;
++	}
++	prism_civil_from_days(days, &year, &month, &day);
++
++	hour = (int)(rem / 3600);
++	rem %= 3600;
++	minute = (int)(rem / 60);
++	second = (int)(rem % 60);
++
++	status_b = prism_cmos_read(CMOS_REG_STATUS_B);
++	binary = (status_b & CMOS_STATUS_B_BINARY) != 0;
++	is24 = (status_b & CMOS_STATUS_B_24HOUR) != 0;
++
++	/* Stop the update cycle while the registers are rewritten. */
++	prism_cmos_write(CMOS_REG_STATUS_B, status_b | 0x80);
++
++	prism_cmos_write(CMOS_REG_SECONDS, prism_cmos_encode(second, binary));
++	prism_cmos_write(CMOS_REG_MINUTES, prism_cmos_encode(minute, binary));
++	if (is24) {
++		prism_cmos_write(CMOS_REG_HOURS, prism_cmos_encode(hour, binary));
++	} else {
++		int h = hour % 12;
++
++		if (h == 0) {
++			h = 12;
++		}
++		prism_cmos_write(CMOS_REG_HOURS, prism_cmos_encode(h, binary) |
++		    (hour >= 12 ? 0x80 : 0));
++	}
++	prism_cmos_write(CMOS_REG_DAY, prism_cmos_encode(day, binary));
++	prism_cmos_write(CMOS_REG_MONTH, prism_cmos_encode((int)month, binary));
++	prism_cmos_write(CMOS_REG_YEAR, prism_cmos_encode(year % 100, binary));
++	if (century_register != 0) {
++		prism_cmos_write(century_register,
++		    prism_cmos_encode(year / 100, binary));
++	}
++
++	prism_cmos_write(CMOS_REG_STATUS_B, status_b & ~0x80);
++}
++
++/* The "IORTC" service IOKitInitializeTime() (and users) can find. */
++class prismRTClock : public IORTC {
++	OSDeclareDefaultStructors(prismRTClock);
++
++public:
++	long getGMTTimeOfDay(void) APPLE_KEXT_OVERRIDE;
++	void setGMTTimeOfDay(long secs) APPLE_KEXT_OVERRIDE;
++	void setAlarmEnable(IOOptionBits message) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(prismRTClock, IORTC)
++
++long
++prismRTClock::getGMTTimeOfDay(void)
++{
++	return (long)prism_cmos_get_seconds();
++}
++
++void
++prismRTClock::setGMTTimeOfDay(long secs)
++{
++	prism_cmos_set_seconds((int64_t)secs);
++}
++
++void
++prismRTClock::setAlarmEnable(IOOptionBits message)
++{
++	/* No alarm consumer on this target; accept the request. */
++	(void)message;
++}
++
++/* ------------------------------------------------------------------------ */
++/* NVRAM                                                                    */
++/* ------------------------------------------------------------------------ */
++
++#define PRISM_NVRAM_BANK_SIZE   0x2000
++#define PRISM_NVRAM_BLOCK_SIZE  0x10
++
++/*
++ * Open Firmware/CHRP NVRAM image:
++ *
++ *   0x00  chrp header, name "nvram", len 2 blocks
++ *   0x10  Apple extension: adler32, generation, 8 bytes padding
++ *   0x20  "common" partition (chrp header + "name=value\0" records)
++ *   ...   "system" partition
++ *
++ * The adler32 covers everything from the generation field to the end of the
++ * bank, exactly what IONVRAMCHRPHandler::unserializeImage() verifies.
++ */
++static uint32_t
++prism_adler32(const uint8_t *buf, size_t len)
++{
++	uint32_t low = 1, high = 0;
++	size_t i;
++
++	for (i = 0; i < len; i++) {
++		if ((i % 5000) == 0) {
++			low %= 65521;
++			high %= 65521;
++		}
++		low += buf[i];
++		high += low;
++	}
++	low %= 65521;
++	high %= 65521;
++
++	return (high << 16) | low;
++}
++
++static uint8_t
++prism_chrp_checksum(uint16_t blocks, const uint8_t name[12])
++{
++	uint16_t sum = (uint8_t)(blocks & 0xff);
++	int i;
++
++	sum += (uint8_t)(blocks >> 8);
++	for (i = 0; i < 12; i++) {
++		sum += name[i];
++	}
++	while (sum > 0xff) {
++		sum = (uint16_t)((sum & 0xff) + (sum >> 8));
++	}
++
++	return (uint8_t)(sum & 0xff);
++}
++
++static uint32_t
++prism_nvram_partition(uint8_t *dst, const char *name,
++    const char *records, size_t record_length)
++{
++	uint8_t name12[12] = { 0 };
++	size_t name_length = strlen(name);
++	uint32_t total, blocks, region;
++
++	if (name_length > sizeof(name12)) {
++		name_length = sizeof(name12);
++	}
++	bcopy(name, name12, name_length);
++
++	total = (uint32_t)(16 + record_length);
++	blocks = (total + PRISM_NVRAM_BLOCK_SIZE - 1) / PRISM_NVRAM_BLOCK_SIZE;
++	region = blocks * PRISM_NVRAM_BLOCK_SIZE;
++
++	dst[0] = 0;
++	dst[1] = prism_chrp_checksum((uint16_t)blocks, name12);
++	dst[2] = (uint8_t)(blocks & 0xff);
++	dst[3] = (uint8_t)((blocks >> 8) & 0xff);
++	bcopy(name12, dst + 4, sizeof(name12));
++	bzero(dst + 16, region - 16);
++	bcopy(records, dst + 16, record_length);
++
++	return region;
++}
++
++static void
++prism_build_nvram_image(uint8_t *image, uint32_t size)
++{
++	static const uint8_t top_name[12] = { 'n', 'v', 'r', 'a', 'm' };
++	static const char common_records[] = "auto-boot?=false";
++	static const char system_records[] = "boot-args=";
++	uint32_t offset, adler;
++
++	bzero(image, size);
++
++	/* Top-level "nvram" header: chrp header (16) + Apple fields (16). */
++	image[0] = 0;
++	image[1] = prism_chrp_checksum(2, top_name);
++	image[2] = 2;
++	image[3] = 0;
++	bcopy(top_name, image + 4, sizeof(top_name));
++	image[20] = 1;              /* generation */
++
++	offset = 32;
++	offset += prism_nvram_partition(image + offset, "common",
++	    common_records, sizeof(common_records));
++	offset += prism_nvram_partition(image + offset, "system",
++	    system_records, sizeof(system_records));
++
++	adler = prism_adler32(image + 20, size - 20);
++	image[16] = (uint8_t)(adler & 0xff);
++	image[17] = (uint8_t)((adler >> 8) & 0xff);
++	image[18] = (uint8_t)((adler >> 16) & 0xff);
++	image[19] = (uint8_t)((adler >> 24) & 0xff);
++}
++
++class prismNVRAMController : public IONVRAMController {
++	OSDeclareDefaultStructors(prismNVRAMController);
++
++	uint8_t    *_bank;
++	IOByteCount _bankSize;
++
++public:
++	bool initWithSize(IOByteCount size);
++	void free(void) APPLE_KEXT_OVERRIDE;
++
++	IOReturn read(IOByteCount offset, UInt8 *buffer,
++	    IOByteCount length) APPLE_KEXT_OVERRIDE;
++	IOReturn write(IOByteCount offset, UInt8 *buffer,
++	    IOByteCount length) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(prismNVRAMController, IONVRAMController)
++
++bool
++prismNVRAMController::initWithSize(IOByteCount size)
++{
++	if (!IONVRAMController::init()) {
++		return false;
++	}
++
++	_bank = IONewZeroData(uint8_t, size);
++	if (_bank == NULL) {
++		return false;
++	}
++	_bankSize = size;
++	prism_build_nvram_image(_bank, (uint32_t)size);
++
++	return true;
++}
++
++void
++prismNVRAMController::free(void)
++{
++	if (_bank != NULL) {
++		IODeleteData(_bank, uint8_t, _bankSize);
++		_bank = NULL;
++	}
++	IONVRAMController::free();
++}
++
++IOReturn
++prismNVRAMController::read(IOByteCount offset, UInt8 *buffer,
++    IOByteCount length)
++{
++	if (_bank == NULL || buffer == NULL ||
++	    offset > _bankSize || length > (_bankSize - offset)) {
++		return kIOReturnBadArgument;
++	}
++
++	bcopy(_bank + offset, buffer, length);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++prismNVRAMController::write(IOByteCount offset, UInt8 *buffer,
++    IOByteCount length)
++{
++	if (_bank == NULL || buffer == NULL ||
++	    offset > _bankSize || length > (_bankSize - offset)) {
++		return kIOReturnBadArgument;
++	}
++
++	bcopy(buffer, _bank + offset, length);
++	return kIOReturnSuccess;
++}
++
++/* ------------------------------------------------------------------------ */
++/* Per-CPU IOKit nubs                                                       */
++/* ------------------------------------------------------------------------ */
++
++/*
++ * The x86 IOKit glue requires the cpu_id_t handed to ml_processor_register()
++ * to be an IOCPU object: iokit/Kernel/IOCPU.cpp's PE_cpu_machine_init() casts
++ * it with OSDynamicCast() and calls initCPU().  On real Macs those objects come
++ * from the closed-source AppleACPICPU driver.  Provide the smallest concrete
++ * IOCPU here; the architectural bring-up of an application processor (APIC
++ * configuration, INIT-SIPI, do_init_slave(), cpu_thread_init()) is already
++ * performed by the kernel's own MP code, so these hooks only need to keep the
++ * IOKit-side bookkeeping consistent.
++ */
++class prismCPU : public IOCPU {
++	OSDeclareDefaultStructors(prismCPU);
++
++public:
++	bool initWithCPU(UInt32 cpuNumber);
++	void setMachProcessor(processor_t processor);
++
++	void initCPU(bool boot) APPLE_KEXT_OVERRIDE;
++	void quiesceCPU(void) APPLE_KEXT_OVERRIDE;
++	kern_return_t startCPU(vm_offset_t start_paddr,
++	    vm_offset_t arg_paddr) APPLE_KEXT_OVERRIDE;
++	void haltCPU(void) APPLE_KEXT_OVERRIDE;
++	const OSSymbol * getCPUName(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(prismCPU, IOCPU)
++
++static const OSSymbol * gPrismCPUName = NULL;
++
++bool
++prismCPU::initWithCPU(UInt32 cpuNumber)
++{
++	if (!IOCPU::init()) {
++		return false;
++	}
++
++	if (gPrismCPUName == NULL) {
++		gPrismCPUName = OSSymbol::withCString("prism-cpu");
++	}
++
++	setCPUNumber(cpuNumber);
++	setCPUState(kIOCPUStateUninitalized);
++
++	return true;
++}
++
++void
++prismCPU::setMachProcessor(processor_t processor)
++{
++	machProcessor = processor;
++}
++
++/*
++ * Runs on the target CPU, both the first time it is started (boot = true) and
++ * on resume from sleep (boot = false).  PE_cpu_machine_init() is called from
++ * cpu_machine_init() just before the CPU marks itself running.
++ */
++void
++prismCPU::initCPU(bool boot)
++{
++	(void) boot;
++	setCPUState(kIOCPUStateRunning);
++}
++
++/* Runs on the target CPU before the system sleeps; nothing to do here. */
++void
++prismCPU::quiesceCPU(void)
++{
++}
++
++/*
++ * The platform hook for releasing a secondary CPU.  x86 does not use it:
++ * intel_startCPU() issues the INIT-SIPI itself.
++ */
++kern_return_t
++prismCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
++{
++	(void) start_paddr;
++	(void) arg_paddr;
++	return KERN_SUCCESS;
++}
++
++/* Runs on the target CPU being taken down (only used for sleep/resume). */
++void
++prismCPU::haltCPU(void)
++{
++	setCPUState(kIOCPUStateStopped);
++}
++
++const OSSymbol *
++prismCPU::getCPUName(void)
++{
++	return gPrismCPUName;
++}
++
++/* ------------------------------------------------------------------------ */
++/* IOResources client                                                       */
++/* ------------------------------------------------------------------------ */
++
++/*
++ * The IOResources service records the resources that have been published to it
++ * in its "IOResourceMatched" property, but only while it has at least one
++ * match: IOService::doServiceMatch() (iokit/Kernel/IOService.cpp) collects the
++ * property keys into that property from inside the "matches->getCount()" arm.
++ * The personality catalogue is keyed by IOProviderClass, so a match requires a
++ * driver personality with "IOProviderClass = IOResources" - on a real Mac some
++ * kext provides one.
++ *
++ * Without it "IOResourceMatched" stays unset, and IOFindBSDRoot()
++ * (iokit/bsddev/IOKitBSDInit.cpp) then blocks for its entire 30-second timeout
++ * waiting for the "IOBSD" resource to appear there before it gives up with
++ * "!BSD" - a kext-free boot pays that stall even though no filesystem is ever
++ * going to turn up.
++ *
++ * This client stands in for that kext.  It deliberately does nothing; its only
++ * job is to give the resource service a match so the property is populated.
++ */
++class prismIOResourcesClient : public IOService {
++	OSDeclareDefaultStructors(prismIOResourcesClient);
++};
++
++OSDefineMetaClassAndStructors(prismIOResourcesClient, IOService)
++
++/* ------------------------------------------------------------------------ */
++/* Platform expert                                                          */
++/* ------------------------------------------------------------------------ */
++
++class prismPlatformExpert : public IODTPlatformExpert {
++	OSDeclareDefaultStructors(prismPlatformExpert);
++
++	prismNVRAMController *_nvramController;
++	prismRTClock         *_rtc;
++	prismCPU             *_cpus[MAX_CPUS];
++
++public:
++	bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
++	bool configure(IOService * provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++
++	const char * deleteList(void) APPLE_KEXT_OVERRIDE;
++	const char * excludeList(void) APPLE_KEXT_OVERRIDE;
++
++	long getGMTTimeOfDay(void) APPLE_KEXT_OVERRIDE;
++	void setGMTTimeOfDay(long secs) APPLE_KEXT_OVERRIDE;
++
++private:
++	int registerCPUs(void);
++	bool publishNVRAMController(void);
++	void publishPlatformUUID(void);
++};
++
++#define super IODTPlatformExpert
++OSDefineMetaClassAndStructors(prismPlatformExpert, IODTPlatformExpert)
++
++/*
++ * Register and start the application processors described by the ACPI MADT.
++ *
++ * The open-source x86 kernel contains the entire MP implementation -
++ * smp_init(), cpu_topology_sort(), intel_startCPU(), the INIT-SIPI trampoline
++ * and the pstart slave entry point - but nothing ever calls the registration
++ * entry point, ml_processor_register(): only the ARM platform code does.  On
++ * real Macs the closed-source ACPI platform driver (AppleACPIPlatform /
++ * AppleACPICPU) walks the MADT and performs this registration.  Do the same
++ * here so that "-smp N" really yields N schedulable CPUs.
++ *
++ * ml_processor_register() implements a strict two-phase protocol (see
++ * osfmk/i386/machine_routines.c):
++ *
++ *   1. register every processor with start = FALSE.  The boot processor must
++ *      be registered first because cpu_data_alloc(is_boot_cpu = TRUE) asserts
++ *      that real_ncpus == 1.
++ *   2. publish the count with ml_set_max_cpus() so that ml_wait_max_cpus()
++ *      releases (PE_lockdown_iokit(), mcache_init(), ...) and
++ *      cpu_topology_start_cpu() knows how many processors may be started.
++ *   3. start every non-boot processor with start = TRUE.  The first of these
++ *      calls performs the one-time topology sort, then each one performs the
++ *      per-cpu cross-call setup and issues the INIT-SIPI.
++ *
++ * Returns the number of registered processors, or 0 if not even the boot
++ * processor could be registered (the caller then falls back to a single CPU).
++ */
++int
++prismPlatformExpert::registerCPUs(void)
++{
++	uint32_t        apic_ids[MAX_CPUS];
++	prismCPU       *cpu_nubs[MAX_CPUS];
++	uint32_t        apic_ids_to_start[MAX_CPUS];
++	uint32_t        boot_apic_id = lapic_safe_apicid();
++	uint32_t        madt_cpus;
++	uint32_t        num_to_start = 0;
++	uint32_t        registered = 0;
++	uint32_t        i;
++	kern_return_t   kr;
++
++	madt_cpus = acpi_get_cpu_apic_ids(apic_ids, MAX_CPUS);
++
++	/* Phase 1: register the boot processor first, then the others. */
++	for (i = 0; i < madt_cpus + 1; i++) {
++		processor_t     processor = PROCESSOR_NULL;
++		uint32_t        apic_id = (i == 0) ? boot_apic_id : apic_ids[i - 1];
++		prismCPU       *cpu;
++
++		if (registered >= MAX_CPUS) {
++			break;
++		}
++		if (i > 0 && apic_id == boot_apic_id) {
++			continue;
++		}
++
++		cpu = new prismCPU;
++		if (cpu == NULL || !cpu->initWithCPU(registered)) {
++			OSSafeReleaseNULL(cpu);
++			IOLog("prismPlatformExpert: cannot create CPU object (lapic 0x%x)\n",
++			    apic_id);
++			if (i == 0) {
++				return 0;
++			}
++			continue;
++		}
++
++		kr = ml_processor_register((cpu_id_t)cpu, apic_id, &processor,
++		    (i == 0) ? TRUE : FALSE, FALSE);
++		if (kr != KERN_SUCCESS) {
++			IOLog("prismPlatformExpert: cannot register CPU (lapic 0x%x): %d\n",
++			    apic_id, (int)kr);
++			cpu->release();
++			if (i == 0) {
++				return 0;
++			}
++			continue;
++		}
++
++		cpu->setMachProcessor(processor);
++		_cpus[registered] = cpu;
++		if (i > 0) {
++			cpu_nubs[num_to_start] = cpu;
++			apic_ids_to_start[num_to_start] = apic_id;
++			num_to_start++;
++		}
++		registered++;
++	}
++
++	if (registered == 0) {
++		return 0;
++	}
++
++	/* Phase 2: let the rest of the kernel know how many CPUs to expect. */
++	ml_set_max_cpus(registered);
++
++	/* Phase 3: bring the application processors online. */
++	for (i = 0; i < num_to_start; i++) {
++		processor_t     processor = PROCESSOR_NULL;
++
++		kr = ml_processor_register((cpu_id_t)cpu_nubs[i],
++		    apic_ids_to_start[i], &processor, FALSE, TRUE);
++		if (kr != KERN_SUCCESS) {
++			IOLog("prismPlatformExpert: cannot start CPU (lapic 0x%x): %d\n",
++			    apic_ids_to_start[i], (int)kr);
++		}
++	}
++
++	return (int)registered;
++}
++
++bool
++prismPlatformExpert::start(IOService * provider)
++{
++	if (!super::start(provider)) {
++		IOLog("prismPlatformExpert: super::start failed\n");
++		return false;
++	}
++
++	/*
++	 * The pthread kext normally registers the pthread function table; the
++	 * kernel's own bsd_init() panics without it.  Install the stub table.
++	 */
++	pthread_kext_stub_register();
++
++	/*
++	 * osfmk/i386/i386_init.c has already walked the ACPI MADT with
++	 * acpi_count_enabled_logical_processors() and left the result in
++	 * max_cpus_from_firmware.  Register and start those processors now; on
++	 * a uniprocessor MADT (or if it is unusable) this leaves exactly one
++	 * CPU online, which is what this kernel used to hard-code.
++	 */
++	if (max_cpus_from_firmware != 0) {
++		IOLog("prismPlatformExpert: ACPI MADT reports %u logical processor(s)\n",
++		    max_cpus_from_firmware);
++	} else {
++		IOLog("prismPlatformExpert: ACPI MADT not usable; assuming 1 CPU\n");
++	}
++
++	{
++		int ncpu = registerCPUs();
++
++		if (ncpu < 1) {
++			/* Registration failed outright; stay on the boot CPU. */
++			ml_set_max_cpus(1);
++			ncpu = 1;
++		}
++		IOLog("prismPlatformExpert: %d CPU(s) registered and started\n", ncpu);
++	}
++
++	/* Publish the real-time clock. */
++	_rtc = new prismRTClock;
++	if (_rtc != NULL && _rtc->init()) {
++		publishResource("IORTC", _rtc);
++		IOLog("prismPlatformExpert: published IORTC (CMOS RTC)\n");
++	} else {
++		OSSafeReleaseNULL(_rtc);
++		IOLog("prismPlatformExpert: no RTC available\n");
++	}
++
++	/* Publish NVRAM. */
++	if (!publishNVRAMController()) {
++		IOLog("prismPlatformExpert: no NVRAM available\n");
++	}
++
++	IOLog("prismPlatformExpert: platform expert started\n");
++
++	return true;
++}
++
++bool
++prismPlatformExpert::publishNVRAMController(void)
++{
++	IORegistryEntry *chosen;
++	IORegistryEntry *options;
++	OSData          *bankSizeData;
++	OSData          *imageData;
++	uint8_t         *image;
++	uint32_t         bankSize = PRISM_NVRAM_BANK_SIZE;
++
++	/*
++	 * IODTNVRAM does not talk to the RTC/NVRAM controller directly on
++	 * startup: it asks the bootloader for a pre-read image through the
++	 * /chosen "nvram-bank-size" and "nvram-proxy-data" properties (the
++	 * real boot.efi passes the EFI variable store there).  There is no
++	 * such bootloader here, so describe an empty CHRP bank ourselves.
++	 */
++	image = IONewZeroData(uint8_t, bankSize);
++	if (image == NULL) {
++		return false;
++	}
++	prism_build_nvram_image(image, bankSize);
++
++	chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++	bankSizeData = OSData::withBytes(&bankSize, sizeof(bankSize));
++	imageData = OSData::withBytes(image, bankSize);
++	IODeleteData(image, uint8_t, bankSize);
++
++	if (chosen == NULL || bankSizeData == NULL || imageData == NULL) {
++		if (chosen != NULL) {
++			chosen->release();
++		}
++		OSSafeReleaseNULL(bankSizeData);
++		OSSafeReleaseNULL(imageData);
++		return false;
++	}
++
++	chosen->setProperty("nvram-bank-size", bankSizeData);
++	chosen->setProperty("nvram-proxy-data", imageData);
++	chosen->release();
++	bankSizeData->release();
++	imageData->release();
++
++	/* Turn /options into a real IODTNVRAM. */
++	publishNVRAM();
++
++	_nvramController = new prismNVRAMController;
++	if (_nvramController == NULL ||
++	    !_nvramController->initWithSize(bankSize)) {
++		OSSafeReleaseNULL(_nvramController);
++		return false;
++	}
++
++	/*
++	 * IODTPlatformExpert::registerNVRAMController() forwards to dtNVRAM,
++	 * which processTopLevel() would have set.  This platform expert does
++	 * not run processTopLevel(), so hand the controller to the IODTNVRAM
++	 * on /options directly...
++	 */
++	options = IORegistryEntry::fromPath("/options", gIODTPlane);
++	if (options != NULL) {
++		IODTNVRAM *nvram = OSDynamicCast(IODTNVRAM, options);
++
++		if (nvram != NULL) {
++			nvram->registerNVRAMController(_nvramController);
++		}
++		options->release();
++	}
++
++	/*
++	 * ...and publish the "IONVRAM" resource IOKitInitializeTime() waits
++	 * for.  IOPlatformExpert::registerNVRAMController() would do this, but
++	 * on x86_64 it also runs publishPlatformUUIDAndSerial() and hence
++	 * IOPlatformExpertDevice::generatePlatformUUID(), whose SHA-1 is
++	 * provided by the closed corecrypto kext and is therefore unavailable
++	 * in a kext-free kernel.
++	 */
++	publishResource("IONVRAM");
++	IOLog("prismPlatformExpert: published IONVRAM (%u-byte CHRP bank)\n",
++	    bankSize);
++
++	/* Publish the platform UUID the way generatePlatformUUID() would. */
++	publishPlatformUUID();
++
++	return true;
++}
++
++/*
++ * Return a retained copy of a 16-byte UUID property at path/name, or NULL.
++ * The value is looked up on the device-tree plane, where both /options and
++ * /efi/platform live.
++ */
++static OSData *
++prism_copy_uuid_property(const char *path, const char *name)
++{
++	IORegistryEntry *entry;
++	OSData          *data;
++
++	entry = IORegistryEntry::fromPath(path, gIODTPlane);
++	if (entry == NULL) {
++		return NULL;
++	}
++
++	data = OSDynamicCast(OSData, entry->getProperty(name));
++	if (data != NULL && data->getLength() == sizeof(uuid_t)) {
++		data->retain();
++	} else {
++		data = NULL;
++	}
++
++	entry->release();
++
++	return data;
++}
++
++void
++prismPlatformExpert::publishPlatformUUID(void)
++{
++	OSData       *data;
++	OSString     *string;
++	uuid_string_t uuid;
++
++	/*
++	 * IOPlatformExpertDevice::generatePlatformUUID() hashes the
++	 * /efi/platform "system-id" with SHA-1 (provided by the closed
++	 * corecrypto kext), then falls back to the /options "platform-uuid"
++	 * the firmware supplies.  SHA-1 is unavailable here, but both sources
++	 * are already 16-byte UUIDs, so publish one of them verbatim.
++	 */
++	data = prism_copy_uuid_property("/options", "platform-uuid");
++	if (data == NULL) {
++		data = prism_copy_uuid_property("/efi/platform", "system-id");
++	}
++	if (data == NULL) {
++		IOLog("prismPlatformExpert: no platform UUID available\n");
++		return;
++	}
++
++	uuid_unparse((const uint8_t *)data->getBytesNoCopy(), uuid);
++	data->release();
++
++	string = OSString::withCString(uuid);
++	if (string != NULL) {
++		if (getProvider() != NULL) {
++			getProvider()->setProperty(kIOPlatformUUIDKey, string);
++		}
++		publishResource(kIOPlatformUUIDKey, string);
++		IOLog("prismPlatformExpert: platform UUID %s\n", uuid);
++		string->release();
++	}
++}
++
++bool
++prismPlatformExpert::configure(IOService * provider)
++{
++	/*
++	 * IOPlatformExpert::configure() publishes anything in the "top-level"
++	 * property.  IODTPlatformExpert::configure() would then run
++	 * processTopLevel(), whose CPU/NVRAM handling assumes a real Mac; we
++	 * do that work explicitly in start() instead.
++	 */
++	return IOPlatformExpert::configure(provider);
++}
++
++void
++prismPlatformExpert::free(void)
++{
++	for (size_t i = 0; i < MAX_CPUS; i++) {
++		OSSafeReleaseNULL(_cpus[i]);
++	}
++	OSSafeReleaseNULL(_nvramController);
++	OSSafeReleaseNULL(_rtc);
++	super::free();
++}
++
++const char *
++prismPlatformExpert::deleteList(void)
++{
++	return NULL;
++}
++
++const char *
++prismPlatformExpert::excludeList(void)
++{
++	return NULL;
++}
++
++long
++prismPlatformExpert::getGMTTimeOfDay(void)
++{
++	return (long)prism_cmos_get_seconds();
++}
++
++void
++prismPlatformExpert::setGMTTimeOfDay(long secs)
++{
++	prism_cmos_set_seconds((int64_t)secs);
++}
+\ No newline at end of file
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 2b14eda..78cc96e 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -35,6 +35,17 @@
+ const char * gIOKernelConfigTables =
+     "("
+     "   {"
++    "     'IOClass'         = prismPlatformExpert;"
++    "     'IOProviderClass' = IOPlatformExpertDevice;"
++    "     'IONameMatch'     = ACPI;"
++    "     'IOProbeScore'    = 10000:32;"
++    "   },"
++    "   {"
++    "     'IOClass'         = prismIOResourcesClient;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOProbeScore'    = 0:32;"
++    "   },"
++    "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+     "     'IOProbeScore'    = 0:32;"
+diff --git a/iokit/conf/files b/iokit/conf/files
+index 039641d..e03a3ce 100644
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -79,6 +79,7 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
+ iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
+ 
+ iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
++iokit/Kernel/prismPlatformExpert.cpp			optional iokitcpp
+ iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp
+ 
+ iokit/Kernel/IOCPU.cpp					optional iokitcpp
+diff --git a/iokit/conf/files.x86_64 b/iokit/conf/files.x86_64
+index 33e7bcb..cb9baca 100644
+--- a/iokit/conf/files.x86_64
++++ b/iokit/conf/files.x86_64
+@@ -3,6 +3,8 @@
+ 
+ iokit/Kernel/IOSyncer.cpp				optional iokitcpp
+ 
++iokit/Families/IONVRAM/IONVRAMController.cpp		optional iokitcpp
++
+ iokit/Kernel/x86_64/IOAsmSupport.s                            standard
+ 
+ # Power Domains
+diff --git a/libkern/crypto/corecrypto_aes.c b/libkern/crypto/corecrypto_aes.c
+index 20ff4f1..c35c85d 100644
+--- a/libkern/crypto/corecrypto_aes.c
++++ b/libkern/crypto/corecrypto_aes.c
+@@ -32,10 +32,27 @@
+ #include <corecrypto/ccaes.h>
+ #include <kern/debug.h>
+ 
++/*
++ * The AES implementations themselves live in the closed-source corecrypto
++ * kext (com.apple.kec.corecrypto); g_crypto_funcs is installed by
++ * register_crypto_functions() when that kext loads.  This file only wraps the
++ * ccmode API around them.
++ *
++ * For the kext-free bring-up of this port g_crypto_funcs stays NULL, so every
++ * entry point here has to tolerate it: without these checks the boot path
++ * faults in aes_encrypt_key128() (tcp_init() builds a TCP fast open key) the
++ * moment g_crypto_funcs is dereferenced.  Return aes_error instead; the callers
++ * that merely set up a key keep going, and nothing in the boot path actually
++ * encrypts with AES.
++ */
+ aes_rval
+ aes_encrypt_key(const unsigned char *key, int key_len, aes_encrypt_ctx cx[1])
+ {
+-	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_encrypt;
++	const struct ccmode_cbc *cbc = g_crypto_funcs ? g_crypto_funcs->ccaes_cbc_encrypt : NULL;
++
++	if (!cbc) {
++		return aes_error;
++	}
+ 
+ 	/* Make sure the context size for the mode fits in the one we have */
+ 	if (cbc->size > sizeof(aes_encrypt_ctx)) {
+@@ -49,7 +66,12 @@ aes_rval
+ aes_encrypt_cbc(const unsigned char *in_blk, const unsigned char *in_iv, unsigned int num_blk,
+     unsigned char *out_blk, aes_encrypt_ctx cx[1])
+ {
+-	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_encrypt;
++	const struct ccmode_cbc *cbc = g_crypto_funcs ? g_crypto_funcs->ccaes_cbc_encrypt : NULL;
++
++	if (!cbc) {
++		return aes_error;
++	}
++
+ 	cccbc_iv_decl(cbc->block_size, ctx_iv);
+ 
+ 	int rc = cccbc_set_iv(cbc, ctx_iv, in_iv);
+@@ -72,7 +94,11 @@ aes_encrypt(const unsigned char *in_blk, unsigned char *out_blk, aes_encrypt_ctx
+ aes_rval
+ aes_decrypt_key(const unsigned char *key, int key_len, aes_decrypt_ctx cx[1])
+ {
+-	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_decrypt;
++	const struct ccmode_cbc *cbc = g_crypto_funcs ? g_crypto_funcs->ccaes_cbc_decrypt : NULL;
++
++	if (!cbc) {
++		return aes_error;
++	}
+ 
+ 	/* Make sure the context size for the mode fits in the one we have */
+ 	if (cbc->size > sizeof(aes_decrypt_ctx)) {
+@@ -86,7 +112,12 @@ aes_rval
+ aes_decrypt_cbc(const unsigned char *in_blk, const unsigned char *in_iv, unsigned int num_blk,
+     unsigned char *out_blk, aes_decrypt_ctx cx[1])
+ {
+-	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_decrypt;
++	const struct ccmode_cbc *cbc = g_crypto_funcs ? g_crypto_funcs->ccaes_cbc_decrypt : NULL;
++
++	if (!cbc) {
++		return aes_error;
++	}
++
+ 	cccbc_iv_decl(cbc->block_size, ctx_iv);
+ 
+ 	int rc = cccbc_set_iv(cbc, ctx_iv, in_iv);
+@@ -134,7 +165,7 @@ aes_decrypt_key256(const unsigned char *key, aes_decrypt_ctx cx[1])
+ aes_rval
+ aes_encrypt_key_gcm(const unsigned char *key, int key_len, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
++	const struct ccmode_gcm *gcm = (g_crypto_funcs ? g_crypto_funcs->ccaes_gcm_encrypt : NULL);
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -145,7 +176,7 @@ aes_encrypt_key_gcm(const unsigned char *key, int key_len, ccgcm_ctx *ctx)
+ aes_rval
+ aes_encrypt_key_with_iv_gcm(const unsigned char *key, int key_len, const unsigned char *in_iv, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
++	const struct ccmode_gcm *gcm = (g_crypto_funcs ? g_crypto_funcs->ccaes_gcm_encrypt : NULL);
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -156,7 +187,7 @@ aes_encrypt_key_with_iv_gcm(const unsigned char *key, int key_len, const unsigne
+ aes_rval
+ aes_encrypt_set_iv_gcm(const unsigned char *in_iv, unsigned int len, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
++	const struct ccmode_gcm *gcm = (g_crypto_funcs ? g_crypto_funcs->ccaes_gcm_encrypt : NULL);
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -167,7 +198,7 @@ aes_encrypt_set_iv_gcm(const unsigned char *in_iv, unsigned int len, ccgcm_ctx *
+ aes_rval
+ aes_encrypt_reset_gcm(ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
++	const struct ccmode_gcm *gcm = (g_crypto_funcs ? g_crypto_funcs->ccaes_gcm_encrypt : NULL);
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -178,7 +209,7 @@ aes_encrypt_reset_gcm(ccgcm_ctx *ctx)
+ aes_rval
+ aes_encrypt_inc_iv_gcm(unsigned char *out_iv, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
++	const struct ccmode_gcm *gcm = (g_crypto_funcs ? g_crypto_funcs->ccaes_gcm_encrypt : NULL);
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -189,7 +220,7 @@ aes_encrypt_inc_iv_gcm(unsigned char *out_iv, ccgcm_ctx *ctx)
+ aes_rval
+ aes_encrypt_aad_gcm(const unsigned char *aad, unsigned int aad_bytes, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
++	const struct ccmode_gcm *gcm = (g_crypto_funcs ? g_crypto_funcs->ccaes_gcm_encrypt : NULL);
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -201,7 +232,7 @@ aes_rval
+ aes_encrypt_gcm(const unsigned char *in_blk, unsigned int num_bytes,
+     unsigned char *out_blk, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
++	const struct ccmode_gcm *gcm = (g_crypto_funcs ? g_crypto_funcs->ccaes_gcm_encrypt : NULL);
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -212,7 +243,7 @@ aes_encrypt_gcm(const unsigned char *in_blk, unsigned int num_bytes,
+ aes_rval
+ aes_encrypt_finalize_gcm(unsigned char *tag, size_t tag_bytes, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
++	const struct ccmode_gcm *gcm = (g_crypto_funcs ? g_crypto_funcs->ccaes_gcm_encrypt : NULL);
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -228,7 +259,7 @@ aes_encrypt_finalize_gcm(unsigned char *tag, size_t tag_bytes, ccgcm_ctx *ctx)
+ aes_rval
+ aes_decrypt_key_gcm(const unsigned char *key, int key_len, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
++	const struct ccmode_gcm *gcm = (g_crypto_funcs ? g_crypto_funcs->ccaes_gcm_decrypt : NULL);
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -239,7 +270,7 @@ aes_decrypt_key_gcm(const unsigned char *key, int key_len, ccgcm_ctx *ctx)
+ aes_rval
+ aes_decrypt_key_with_iv_gcm(const unsigned char *key, int key_len, const unsigned char *in_iv, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
++	const struct ccmode_gcm *gcm = (g_crypto_funcs ? g_crypto_funcs->ccaes_gcm_decrypt : NULL);
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -250,7 +281,7 @@ aes_decrypt_key_with_iv_gcm(const unsigned char *key, int key_len, const unsigne
+ aes_rval
+ aes_decrypt_set_iv_gcm(const unsigned char *in_iv, size_t len, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
++	const struct ccmode_gcm *gcm = (g_crypto_funcs ? g_crypto_funcs->ccaes_gcm_decrypt : NULL);
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -266,7 +297,7 @@ aes_decrypt_set_iv_gcm(const unsigned char *in_iv, size_t len, ccgcm_ctx *ctx)
+ aes_rval
+ aes_decrypt_reset_gcm(ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
++	const struct ccmode_gcm *gcm = (g_crypto_funcs ? g_crypto_funcs->ccaes_gcm_decrypt : NULL);
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -277,7 +308,7 @@ aes_decrypt_reset_gcm(ccgcm_ctx *ctx)
+ aes_rval
+ aes_decrypt_inc_iv_gcm(unsigned char *out_iv, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
++	const struct ccmode_gcm *gcm = (g_crypto_funcs ? g_crypto_funcs->ccaes_gcm_decrypt : NULL);
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -288,7 +319,7 @@ aes_decrypt_inc_iv_gcm(unsigned char *out_iv, ccgcm_ctx *ctx)
+ aes_rval
+ aes_decrypt_aad_gcm(const unsigned char *aad, unsigned int aad_bytes, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
++	const struct ccmode_gcm *gcm = (g_crypto_funcs ? g_crypto_funcs->ccaes_gcm_decrypt : NULL);
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -300,7 +331,7 @@ aes_rval
+ aes_decrypt_gcm(const unsigned char *in_blk, unsigned int num_bytes,
+     unsigned char *out_blk, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
++	const struct ccmode_gcm *gcm = (g_crypto_funcs ? g_crypto_funcs->ccaes_gcm_decrypt : NULL);
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -311,7 +342,7 @@ aes_decrypt_gcm(const unsigned char *in_blk, unsigned int num_bytes,
+ aes_rval
+ aes_decrypt_finalize_gcm(unsigned char *tag, size_t tag_bytes, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
++	const struct ccmode_gcm *gcm = (g_crypto_funcs ? g_crypto_funcs->ccaes_gcm_decrypt : NULL);
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -327,7 +358,7 @@ aes_decrypt_finalize_gcm(unsigned char *tag, size_t tag_bytes, ccgcm_ctx *ctx)
+ size_t
+ aes_encrypt_get_ctx_size_gcm(void)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
++	const struct ccmode_gcm *gcm = (g_crypto_funcs ? g_crypto_funcs->ccaes_gcm_encrypt : NULL);
+ 	if (!gcm) {
+ 		return 0;
+ 	}
+@@ -337,7 +368,7 @@ aes_encrypt_get_ctx_size_gcm(void)
+ size_t
+ aes_decrypt_get_ctx_size_gcm(void)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
++	const struct ccmode_gcm *gcm = (g_crypto_funcs ? g_crypto_funcs->ccaes_gcm_decrypt : NULL);
+ 	if (!gcm) {
+ 		return 0;
+ 	}
+diff --git a/osfmk/i386/acpi.c b/osfmk/i386/acpi.c
+index 3824561..bfbb4b4 100644
+--- a/osfmk/i386/acpi.c
++++ b/osfmk/i386/acpi.c
+@@ -55,6 +55,8 @@
+ 
+ #include <i386/tsc.h>
+ 
++#include <stddef.h>
++
+ #define UINT64 uint64_t
+ #define UINT32 uint32_t
+ #define UINT16 uint16_t
+@@ -757,3 +759,100 @@ acpi_count_enabled_logical_processors(void)
+ 
+ 	return enabled_cpu_count;
+ }
++
++/*
++ * Collect the local APIC IDs of the enabled logical processors described by the
++ * ACPI MADT, in the order the firmware lists them, into the caller-supplied
++ * array.  Returns the number of IDs written (bounded by max_ids), or 0 if the
++ * MADT could not be located.
++ *
++ * This is the piece of information the (closed-source) ACPI platform driver
++ * uses to register the application processors with the scheduler via
++ * ml_processor_register(); the open-source kernel only ever counted them.
++ */
++uint32_t
++acpi_get_cpu_apic_ids(uint32_t *apic_ids, uint32_t max_ids)
++{
++	MULTIPLE_APIC_TABLE *madtp;
++	void *end_ptr;
++	APIC_HEADER *next_apic_entryp;
++	uint32_t id_count = 0;
++	uint64_t rsdp_physaddr;
++
++	rsdp_physaddr = efi_get_rsdp_physaddr();
++	if (__improbable(rsdp_physaddr == 0)) {
++		DBG("acpi_get_cpu_apic_ids: Could not get RSDP physaddr from EFI.\n");
++		return 0;
++	}
++
++	madtp = (MULTIPLE_APIC_TABLE *)acpi_find_table(rsdp_physaddr, ACPI_SIG_MADT);
++
++	if (__improbable(madtp == NULL)) {
++		DBG("acpi_get_cpu_apic_ids: Could not find the MADT.\n");
++		return 0;
++	}
++
++	end_ptr = (void *)((uintptr_t)madtp + madtp->Length);
++	next_apic_entryp = (APIC_HEADER *)((uintptr_t)madtp + sizeof(MULTIPLE_APIC_TABLE));
++
++	while ((void *)next_apic_entryp < end_ptr && id_count < max_ids) {
++		switch (next_apic_entryp->Type) {
++		case APIC_PROCESSOR:
++		{
++			MADT_PROCESSOR_APIC *madt_procp = (MADT_PROCESSOR_APIC *)next_apic_entryp;
++			if (madt_procp->ProcessorEnabled) {
++				apic_ids[id_count++] = madt_procp->LocalApicId;
++			}
++
++			break;
++		}
++
++		default:
++			DBG("Ignoring MADT entry type 0x%x length 0x%x\n", next_apic_entryp->Type,
++			    next_apic_entryp->Length);
++			break;
++		}
++
++		next_apic_entryp = (APIC_HEADER *)((uintptr_t)next_apic_entryp + next_apic_entryp->Length);
++	}
++
++	return id_count;
++}
++
++/*
++ * Returns the CMOS RAM index of the RTC century byte as described by the
++ * ACPI FADT, or 0 if the FADT does not provide one.  This is the ACPI
++ * counterpart of Linux's acpi_gbl_FADT.century, consumed by
++ * drivers/rtc/rtc-mc146818-lib.c and drivers/rtc/rtc-cmos.c.
++ */
++uint8_t
++acpi_get_rtc_century(void)
++{
++	FADT_DESCRIPTOR *fadtp;
++	uint64_t rsdp_physaddr;
++
++	rsdp_physaddr = efi_get_rsdp_physaddr();
++	if (__improbable(rsdp_physaddr == 0)) {
++		DBG("acpi_get_rtc_century: Could not get RSDP physaddr from EFI.\n");
++		return 0;
++	}
++
++	fadtp = (FADT_DESCRIPTOR *)acpi_find_table(rsdp_physaddr, FADT_SIG);
++	if (__improbable(fadtp == NULL)) {
++		DBG("acpi_get_rtc_century: Could not find the FADT.\n");
++		return 0;
++	}
++
++	/* Only trust the field if this FADT is long enough to contain it. */
++	if (fadtp->Length <
++	    offsetof(FADT_DESCRIPTOR, Century) + sizeof(fadtp->Century)) {
++		return 0;
++	}
++
++	/* Indices >= 128 are reserved/invalid (Linux rtc-cmos.c does the same). */
++	if (fadtp->Century >= 128) {
++		return 0;
++	}
++
++	return fadtp->Century;
++}
+diff --git a/osfmk/i386/acpi.h b/osfmk/i386/acpi.h
+index 77fa3a9..3e7d8d2 100644
+--- a/osfmk/i386/acpi.h
++++ b/osfmk/i386/acpi.h
+@@ -49,6 +49,8 @@ extern void        acpi_sleep_kernel(acpi_sleep_callback func, void * refcon);
+ extern void        acpi_idle_kernel(acpi_sleep_callback func, void * refcon);
+ void install_real_mode_bootstrap(void *prot_entry);
+ extern uint32_t    acpi_count_enabled_logical_processors(void);
++extern uint32_t    acpi_get_cpu_apic_ids(uint32_t *apic_ids, uint32_t max_ids);
++extern uint8_t     acpi_get_rtc_century(void);
+ #endif  /* ASSEMBLER */
+ 
+ #endif /* !_I386_ACPI_H_ */
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+index c52f0ab..8b65096 100644
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -286,7 +286,13 @@ random_cpu_init(int cpu)
+ 	assert(cpu != master_cpu);
+ 
+ 	if (!prng_ready) {
+-		panic("random_cpu_init: kernel prng has not been installed");
++		/*
++		 * The kernel PRNG is installed by the corecrypto kext, via
++		 * register_and_init_prng().  For a kernel bootstrap without that
++		 * kext (an in-kernel-only bring-up) there is no per-CPU generator
++		 * to seed; read_random() falls back to the early DRBG.
++		 */
++		return;
+ 	}
+ 
+ 	prng_funcs.initgen(prng_ctx, cpu);
+@@ -296,6 +302,16 @@ random_cpu_init(int cpu)
+ void
+ read_random(void * buffer, u_int numbytes)
+ {
++	if (__improbable(!prng_ready)) {
++		/*
++		 * The kernel PRNG is installed by the corecrypto kext, via
++		 * register_and_init_prng().  For a kernel bootstrap without that
++		 * kext (an in-kernel-only bring-up), fall back to the early
++		 * DRBG, which early_random() initialized during startup.
++		 */
++		read_erandom(buffer, numbytes);
++		return;
++	}
+ 	prng_funcs.refresh(prng_ctx);
+ 	read_random_generate(buffer, numbytes);
+ }

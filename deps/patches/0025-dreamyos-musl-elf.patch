@@ -1,0 +1,129 @@
+Run x86_64 musl ELF PIEs through the dreamyOS Mach-O launcher.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 2aa294e..d6ce501 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -548,6 +548,94 @@ exec_reset_save_path(struct image_params *imgp)
+ 	return 0;
+ }
+ 
++/* Keep the caller's argv[0] after the ELF pathname for the musl launcher. */
++#define IMGPF_MUSL 0x00008000
++
++#if defined(__x86_64__)
++/*
++ * dreamyOS runs musl PIEs through a fixed Mach-O interpreter. Check the
++ * ELF64 header, program headers and PT_INTERP in the first page. The musl
++ * dynamic linker maps the program and its dependencies in user space.
++ */
++static int
++exec_musl_imgact(struct image_params *imgp)
++{
++	static const char interp[] = "/lib/ld-musl-x86_64.so.1";
++	static const char launcher[] = "/usr/libexec/dreamy-musl";
++	struct elf64_header {
++		uint8_t ident[16];
++		uint16_t type, machine;
++		uint32_t version;
++		uint64_t entry, phoff, shoff;
++		uint32_t flags;
++		uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
++	};
++	struct elf64_phdr {
++		uint32_t type, flags;
++		uint64_t offset, vaddr, paddr, filesz, memsz, align;
++	};
++	const struct elf64_header *eh = (const void *)imgp->ip_vdata;
++	uint64_t size = imgp->ip_vattr->va_data_size;
++	uint64_t bytes = MIN(size, PAGE_SIZE);
++	bool has_interp = false, has_dynamic = false, has_entry = false;
++
++	if (memcmp(eh->ident, "\177ELF", 4) != 0) {
++		return -1;
++	}
++	if ((imgp->ip_flags & IMGPF_INTERPRET) || imgp->ip_origcputype != 0 ||
++	    bytes < sizeof(*eh) || eh->ident[4] != 2 || eh->ident[5] != 1 ||
++	    eh->ident[6] != 1 || eh->type != 3 || eh->machine != 62 || eh->version != 1 ||
++	    eh->ehsize != sizeof(*eh) || eh->phentsize != sizeof(struct elf64_phdr) ||
++	    eh->phoff < sizeof(*eh) || (eh->phoff & 7) || eh->phoff > bytes ||
++	    eh->phnum > (bytes - eh->phoff) / sizeof(struct elf64_phdr)) {
++		return ENOEXEC;
++	}
++	/* musl reopens the pathname. Never grant credentials from the ELF. */
++	if (imgp->ip_origvattr->va_mode & (VSUID | VSGID)) {
++		return EACCES;
++	}
++	const struct elf64_phdr *ph = (const void *)(imgp->ip_vdata + eh->phoff);
++	for (unsigned i = 0; i < eh->phnum; i++, ph++) {
++		if (ph->offset > size || ph->filesz > size - ph->offset) {
++			return ENOEXEC;
++		}
++		switch (ph->type) {
++		case 1: /* PT_LOAD */
++			if (ph->filesz > ph->memsz) {
++				return ENOEXEC;
++			}
++			if ((ph->flags & 1) && eh->entry >= ph->vaddr &&
++			    eh->entry - ph->vaddr < ph->filesz) {
++				has_entry = true;
++			}
++			break;
++		case 2: /* PT_DYNAMIC */
++			has_dynamic = ph->filesz != 0;
++			break;
++		case 3: /* PT_INTERP */
++			if (has_interp || ph->filesz != sizeof(interp) ||
++			    ph->offset > bytes - sizeof(interp) ||
++			    memcmp(imgp->ip_vdata + ph->offset, interp, sizeof(interp)) != 0) {
++				return ENOEXEC;
++			}
++			has_interp = true;
++			break;
++		}
++	}
++	if (!has_interp || !has_dynamic || !has_entry) {
++		return ENOEXEC;
++	}
++
++	imgp->ip_flags |= IMGPF_INTERPRET | IMGPF_MUSL;
++	imgp->ip_interp_sugid_fd = -1;
++	strlcpy(imgp->ip_interp_buffer, launcher, sizeof(imgp->ip_interp_buffer));
++	exec_reset_save_path(imgp);
++	int error = exec_save_path(imgp, CAST_USER_ADDR_T(imgp->ip_interp_buffer),
++	    UIO_SYSSPACE, NULL);
++	return error ? error : -3;
++}
++#endif
++
+ /*
+  * exec_shell_imgact
+  *
+@@ -1749,6 +1837,9 @@ struct execsw {
+ }const execsw[] = {
+ 	{ exec_mach_imgact, "Mach-o Binary" },
+ 	{ exec_fat_imgact, "Fat Binary" },
++#if defined(__x86_64__)
++	{ exec_musl_imgact, "dreamyOS musl ELF" },
++#endif
+ 	{ exec_shell_imgact, "Interpreter Script" },
+ 	{ NULL, NULL}
+ };
+@@ -1917,7 +2008,7 @@ encapsulated_binary:
+ 			imgp->ip_vp = NULL;     /* already put */
+ 			imgp->ip_ndp = NULL; /* already nameidone */
+ 
+-			/* Use excpath, which exec_shell_imgact reset to the interpreter */
++			/* Use excpath, which the activator reset to the interpreter */
+ 			NDINIT(ndp, LOOKUP, OP_LOOKUP, FOLLOW | LOCKLEAF,
+ 			    UIO_SYSSPACE, CAST_USER_ADDR_T(excpath), imgp->ip_vfs_context);
+ 
+@@ -5263,7 +5354,7 @@ exec_extract_strings(struct image_params *imgp)
+ 			imgp->ip_argc++;
+ 		}
+ 
+-		if (argv != 0LL) {
++		if (argv != 0LL && !(imgp->ip_flags & IMGPF_MUSL)) {
+ 			/*
+ 			 * If we are running an interpreter, replace the av[0] that was
+ 			 * passed to execve() with the path name that was

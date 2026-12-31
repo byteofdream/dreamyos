@@ -1,0 +1,122 @@
+Use the permanent x86_64 physical map for the root RAMDisk. Accept legacy images inside ksize and require a separately allocated image to be reserved in the EFI memory map.
+
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 9930636..3eb35c1 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -737,17 +737,30 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	if (!didRam) {                                                                                           /* Have we already build this ram disk? */
+ 		didRam = 1;                                                                                             /* Remember we did this */
+ 		if ((regEntry = IORegistryEntry::fromPath( "/chosen/memory-map", gIODTPlane ))) {        /* Find the map node */
+-			data = (OSData *)regEntry->getProperty("RAMDisk");      /* Find the ram disk, if there */
++			data = OSDynamicCast(OSData, regEntry->getProperty("RAMDisk"));
+ 			if (data) {                                                                                      /* We found one */
+-				uintptr_t *ramdParms;
+-				ramdParms = (uintptr_t *)data->getBytesNoCopy();        /* Point to the ram disk base and size */
++				uintptr_t ramdParms[2];
++				if (data->getLength() < sizeof(ramdParms)) {
++					panic("short RAMDisk property");
++				}
++				memcpy(ramdParms, data->getBytesNoCopy(), sizeof(ramdParms));
++#if defined(__x86_64__)
++				/* mdevstrategy computes the byte length in 32 bits. Keep the
++				 * ordinary virtual-address path for both low and high disks. */
++				vm_offset_t disk = ml_boot_ramdisk_map(ramdParms[0], ramdParms[1]);
++				if (!disk || ramdParms[1] > UINT32_MAX) {
++					panic("invalid RAMDisk base 0x%llx size 0x%llx", (uint64_t)ramdParms[0], (uint64_t)ramdParms[1]);
++				}
++#else
+ #if __LP64__
+ #define MAX_PHYS_RAM    (((uint64_t)UINT_MAX) << 12)
+ 				if (ramdParms[1] > MAX_PHYS_RAM) {
+ 					panic("ramdisk params");
+ 				}
+ #endif /* __LP64__ */
+-				(void)mdevadd(-1, ml_static_ptovirt(ramdParms[0]) >> 12, (unsigned int) (ramdParms[1] >> 12), 0);        /* Initialize it and pass back the device number */
++				vm_offset_t disk = ml_static_ptovirt(ramdParms[0]);
++#endif
++				(void)mdevadd(-1, disk >> 12, (unsigned int)(ramdParms[1] >> 12), 0);
+ 			}
+ 			regEntry->release();                                                            /* Toss the entry */
+ 		}
+diff --git a/osfmk/i386/machine_routines.c b/osfmk/i386/machine_routines.c
+index 968f267..37662eb 100644
+--- a/osfmk/i386/machine_routines.c
++++ b/osfmk/i386/machine_routines.c
+@@ -70,6 +70,7 @@
+ #if MONOTONIC
+ #include <kern/monotonic.h>
+ #endif /* MONOTONIC */
++#include <pexpert/i386/efi.h>
+ 
+ extern void     wakeup(void *);
+ 
+@@ -137,6 +138,53 @@ ml_static_ptovirt(
+ #endif
+ }
+ 
++#if defined(__x86_64__)
++/* The bootstrap mapping ends at physfree. A separate RAMDisk allocation
++ * lives in the permanent physical map, even when it is above 4 GiB. */
++vm_offset_t
++ml_boot_ramdisk_map(uint64_t base, uint64_t size)
++{
++	const boot_args *args = PE_state.bootArgs;
++	const uint64_t limit = physmap_max - physmap_base;
++	if (!base || !size || ((base | size) & PAGE_MASK) || base >= limit || size > limit - base) {
++		return 0;
++	}
++
++	/* Older loaders kept the image inside ksize. Outside that region
++	 * every page must be reserved in the sorted EFI map or the VM may
++	 * already have reused it. */
++	const uint64_t end = base + size;
++	if (base >= args->kaddr && end <= (uint64_t)args->kaddr + args->ksize) {
++		return (vm_offset_t)PHYSMAP_PTOV(base);
++	}
++	const unsigned step = args->MemoryMapDescriptorSize;
++	if (step < sizeof(EfiMemoryRange) || !args->MemoryMap || args->MemoryMapSize % step) {
++		return 0;
++	}
++	const vm_offset_t map = ml_static_ptovirt(args->MemoryMap);
++	uint64_t cursor = base;
++	for (unsigned off = 0; off < args->MemoryMapSize; off += step) {
++		const EfiMemoryRange *range = (const EfiMemoryRange *)(map + off);
++		if (range->PhysicalStart > cursor) {
++			break;
++		}
++		uint64_t skip = (cursor - range->PhysicalStart) >> PAGE_SHIFT;
++		if (skip >= range->NumberOfPages) {
++			continue;
++		}
++		if (range->Type != kEfiReservedMemoryType || (range->Attribute & EFI_MEMORY_RUNTIME)) {
++			break;
++		}
++		uint64_t pages = range->NumberOfPages - skip;
++		if (pages >= ((end - cursor) >> PAGE_SHIFT)) {
++			return (vm_offset_t)PHYSMAP_PTOV(base);
++		}
++		cursor += pages << PAGE_SHIFT;
++	}
++	return 0;
++}
++#endif
++
+ vm_offset_t
+ ml_static_slide(
+ 	vm_offset_t vaddr)
+diff --git a/osfmk/i386/machine_routines.h b/osfmk/i386/machine_routines.h
+index 25f5503..306e706 100644
+--- a/osfmk/i386/machine_routines.h
++++ b/osfmk/i386/machine_routines.h
+@@ -94,6 +94,10 @@ vm_offset_t
+     ml_static_ptovirt(
+ 	vm_offset_t);
+ 
++#if defined(__x86_64__)
++vm_offset_t ml_boot_ramdisk_map(uint64_t base, uint64_t size);
++#endif
++
+ void ml_static_mfree(
+ 	vm_offset_t,
+ 	vm_size_t);

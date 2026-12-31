@@ -1,0 +1,76 @@
+Publish x86 commpage pointers after the first kernel writes. A scheduler timer can arrive while the boot thread is taking the initial write fault after vm_protect.
+
+diff --git a/osfmk/i386/commpage/commpage.c b/osfmk/i386/commpage/commpage.c
+index 001fe16..b10ebc5 100644
+--- a/osfmk/i386/commpage/commpage.c
++++ b/osfmk/i386/commpage/commpage.c
+@@ -62,6 +62,7 @@
+ #include <machine/pmap.h>
+ #include <vm/vm_kern.h>
+ #include <vm/vm_map.h>
++#include <os/atomic_private.h>
+ #include <stdatomic.h>
+ 
+ #include <ipc/ipc_port.h>
+@@ -516,12 +517,8 @@ commpage_populate_one(
+ 
+ 	next = 0;
+ 	commPagePtr = (char *)commpage_allocate( submap, (vm_size_t) area_used, uperm );
+-	*kernAddressPtr = commPagePtr;                          // save address either in commPagePtr32 or 64
+ 	commPageBaseOffset = base_offset;
+ 
+-	*time_data = commpage_addr_of( _COMM_PAGE_TIME_DATA_START );
+-	*gtod_time_data = commpage_addr_of( _COMM_PAGE_NEWTIMEOFDAY_DATA );
+-
+ 	/* Stuff in the constants.  We move things into the comm page in strictly
+ 	 * ascending order, so we can check for overlap and panic if so.
+ 	 * Note: the 32-bit cpu_capabilities vector is retained in addition to
+@@ -558,6 +555,13 @@ commpage_populate_one(
+ 	if (next > _COMM_PAGE_END) {
+ 		panic("commpage overflow: next = 0x%08x, commPagePtr = 0x%p", next, commPagePtr);
+ 	}
++
++	/* The first write after vm_protect can fault even on a wired page.
++	 * Let the startup thread finish that fault before a timer interrupt
++	 * can try to update the approximate time in this page. */
++	*time_data = commpage_addr_of(_COMM_PAGE_TIME_DATA_START);
++	*gtod_time_data = commpage_addr_of(_COMM_PAGE_NEWTIMEOFDAY_DATA);
++	os_atomic_store(kernAddressPtr, commPagePtr, release);
+ }
+ 
+ 
+@@ -572,6 +576,7 @@ void
+ commpage_populate( void )
+ {
+ 	commpage_init_cpu_capabilities();
++	simple_lock_init(&commpage_active_cpus_lock, 0);
+ 
+ 	commpage_populate_one(  commpage32_map,
+ 	    &commPagePtr32,
+@@ -603,8 +608,6 @@ commpage_populate( void )
+ #endif
+ 	}
+ 
+-	simple_lock_init(&commpage_active_cpus_lock, 0);
+-
+ 	commpage_update_active_cpus();
+ 	commpage_mach_approximate_time_init();
+ 	commpage_mach_continuous_time_init();
+@@ -924,7 +927,7 @@ commpage_update_mach_approximate_time(uint64_t abstime)
+ 	uint64_t saved_data;
+ 	char *cp;
+ 
+-	cp = commPagePtr32;
++	cp = os_atomic_load(&commPagePtr32, acquire);
+ 	if (cp) {
+ 		cp += (_COMM_PAGE_APPROX_TIME - _COMM_PAGE32_BASE_ADDRESS);
+ 		saved_data = atomic_load_explicit((_Atomic uint64_t *)(uintptr_t)cp, memory_order_relaxed);
+@@ -937,7 +940,7 @@ commpage_update_mach_approximate_time(uint64_t abstime)
+ 			    &saved_data, abstime, memory_order_relaxed, memory_order_relaxed);
+ 		}
+ 	}
+-	cp = commPagePtr64;
++	cp = os_atomic_load(&commPagePtr64, acquire);
+ 	if (cp) {
+ 		cp += (_COMM_PAGE_APPROX_TIME - _COMM_PAGE32_START_ADDRESS);
+ 		saved_data = atomic_load_explicit((_Atomic uint64_t *)(uintptr_t)cp, memory_order_relaxed);

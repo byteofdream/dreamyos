@@ -1,0 +1,161 @@
+Persist a panic log to EFI NVRAM when the kernel dies before the framebuffer
+console is live.
+
+On real hardware the prismxnu kernel crashes in the early boot window, before
+PE_init_iokit() attaches the video console: the screen stays black and, on a
+machine without a serial port, the panic text is invisible -- which makes the
+crash indistinguishable from a hang.
+
+XNU already has a path that writes the panic log to non-volatile storage
+(PESavePanicInfo, driven by the platform expert's panic-info handler), but there
+is no platform expert implementation for it in this tree and, more importantly,
+it is unconditional: a panic that is perfectly readable on screen would be
+written too.  What is wanted is the opposite: silence unless the screen never
+lit up.
+
+This patch adds a small, self-contained writer instead.  At the end of
+SavePanicInfo() the kernel calls prism_nvram_save_panic_log(), which publishes
+up to 2 KiB of the debug buffer as the EFI variable "prismxnu-panic-log":
+
+  * the call goes through pal_efi_call_in_64bit_mode() -- the firmware's
+    SetVariable runs with the Microsoft x86-64 calling convention, and after
+    efi_init() the runtime services live in the kernel half of the address
+    space, which is exactly what that helper is for;
+  * the name and GUID match report_previous_panic() in
+    xnu-loader/src/main.c, which prints the log and deletes the variable on
+    the next boot, so the variable occupies NVRAM for one boot only;
+  * if the debug buffer happens to be empty a short placeholder string is
+    stored, so "the kernel died early" is still distinguishable from "the
+    kernel never died".
+
+The write is gated on !vc_live_output.  vc_live_output becomes true at the end
+of vcattach(), i.e. once the message-buffer replay is done and the framebuffer
+console is taking live output (the flag itself comes with patch 0006).  A
+panic before that point is stashed in NVRAM; a panic that is already on screen
+leaves NVRAM alone, deliberately.
+
+Verified on QEMU+OVMF: an early panic (vc_live_output == 0) stores the log
+("kr=0 efi_status=0x0 len=2048"), the next boot prints
+"==== prismxnu: panic log from a previous boot ====" followed by the text and
+deletes the variable, and a third boot is clean again.  A late panic
+(vc_live_output == 1) writes nothing.
+
+diff --git a/osfmk/i386/AT386/model_dep.c b/osfmk/i386/AT386/model_dep.c
+index e674283..8e2cfaa 100644
+--- a/osfmk/i386/AT386/model_dep.c
++++ b/osfmk/i386/AT386/model_dep.c
+@@ -123,6 +123,9 @@
+ 
+ #include <pexpert/i386/efi.h>
+ 
++#include <machine/pal_routines.h>
++#include <console/video_console.h>
++
+ #include <kern/thread.h>
+ #include <kern/sched.h>
+ #include <mach-o/loader.h>
+@@ -841,6 +844,88 @@ RecordPanicStackshot()
+ 	return;
+ }
+ 
++/*
++ * prismxnu: persist a panic log to EFI NVRAM, but only when the framebuffer
++ * console never came up.
++ *
++ * The point of this path is the "black screen" crash: if the kernel dies
++ * before PE_init_iokit() attaches the video console there is no way to show
++ * anything, and on a machine without a serial port the panic is invisible
++ * (that is exactly how the early-hardware crashes present).  Such a crash is
++ * indistinguishable from a hang, so stash the text in an EFI variable and let
++ * the loader print and clear it on the next boot.
++ *
++ * vc_live_output turns on once vcattach() has replayed the msgbuf and the
++ * video console is actually taking live output; from then on panics are
++ * readable on screen and we deliberately leave NVRAM alone.
++ *
++ * The variable's name and GUID must match report_previous_panic() in
++ * xnu-loader/src/main.c.
++ */
++#define PRISM_PANIC_VAR_GUID \
++	{ 0x1e5f6a7b, 0x2c3d, 0x4e5f, { 0xa6, 0xb7, 0xc8, 0xd9, 0xea, 0xfb, 0x0c, 0x1d } }
++
++static void
++prism_nvram_save_panic_log(void)
++{
++	static const char varname[] = "prismxnu-panic-log";
++	static const char fallback[] =
++	    "prismxnu: kernel panicked before the framebuffer console came up, "
++	    "and left no panic log text\n";
++	EFI_RUNTIME_SERVICES_64 *rt = (EFI_RUNTIME_SERVICES_64 *)gPEEFIRuntimeServices;
++	EFI_GUID guid = PRISM_PANIC_VAR_GUID;
++	uint16_t name[sizeof(varname)];
++	struct pal_efi_registers reg = { };
++	/*
++	 * Stack passed to the firmware.  The MS x86-64 ABI reserves 32 bytes of
++	 * shadow space; the 5th argument (the data pointer) is the first stack
++	 * argument, at +0x20.  48 bytes keeps it a 16-byte multiple.
++	 */
++	uint64_t stack[6];
++	const char *data;
++	uint64_t len;
++	uint64_t status = ~0ULL;
++	kern_return_t kr;
++	size_t i;
++
++	if (rt == NULL || rt->SetVariable == 0) {
++		return;
++	}
++
++	for (i = 0; i < sizeof(varname); i++) {
++		name[i] = (uint16_t)(uint8_t)varname[i];
++	}
++
++	if (debug_buf_base != NULL && debug_buf_ptr > debug_buf_base) {
++		data = debug_buf_base;
++		len = (uint64_t)(debug_buf_ptr - debug_buf_base);
++		/* NVRAM is small; a truncated head of the log is still useful. */
++		if (len > 2048) {
++			len = 2048;
++		}
++	} else {
++		data = fallback;
++		len = sizeof(fallback) - 1;
++	}
++
++	reg.rcx = (uint64_t)(uintptr_t)name;
++	reg.rdx = (uint64_t)(uintptr_t)&guid;
++	reg.r8 = EFI_VARIABLE_NON_VOLATILE |
++	    EFI_VARIABLE_BOOTSERVICE_ACCESS |
++	    EFI_VARIABLE_RUNTIME_ACCESS;
++	reg.r9 = len;
++	reg.rax = 0;
++
++	memset(stack, 0, sizeof(stack));
++	stack[4] = (uint64_t)(uintptr_t)data;
++
++	kr = pal_efi_call_in_64bit_mode(rt->SetVariable, &reg, stack,
++	    sizeof(stack), &status);
++
++	kprintf("prismxnu: nvram panic log: kr=%d efi_status=0x%llx len=%llu\n",
++	    (int)kr, (unsigned long long)status, (unsigned long long)len);
++}
++
+ void
+ SavePanicInfo(
+ 	__unused const char *message, void *panic_data, uint64_t panic_options)
+@@ -933,6 +1018,15 @@ SavePanicInfo(
+ 	 * from when we tried to capture it.
+ 	 */
+ 	paniclog_flush_internal(kPaniclogFlushStackshot);
++
++	/*
++	 * If the video console never came up the panic is invisible on screen
++	 * (and possibly on serial-less hardware), so leave a copy in NVRAM for
++	 * the loader to show on the next boot.  See prism_nvram_save_panic_log().
++	 */
++	if (!vc_live_output) {
++		prism_nvram_save_panic_log();
++	}
+ }
+ 
+ void

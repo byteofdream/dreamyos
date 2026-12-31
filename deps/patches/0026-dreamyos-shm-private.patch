@@ -1,0 +1,41 @@
+diff --git a/bsd/kern/posix_shm.c b/bsd/kern/posix_shm.c
+index 83c050c..80f7af8 100644
+--- a/bsd/kern/posix_shm.c
++++ b/bsd/kern/posix_shm.c
+@@ -760,12 +760,16 @@ pshm_mmap(
+ 		return 0;
+ 	}
+ 
+-	if (!(flags & MAP_SHARED)) {
++	if (!!(flags & MAP_SHARED) == !!(flags & MAP_PRIVATE)) {
+ 		return EINVAL;
+ 	}
++	docow = (flags & MAP_PRIVATE) != 0;
++	if (docow && !(fp->f_flag & FREAD)) {
++		return EACCES;
++	}
+ 
+-	/* Can't allow write permission if the shm_open() didn't allow them. */
+-	if (!(fp->f_flag & FWRITE)) {
++	/* Private writes go to the caller's copy, never the shared object. */
++	if (!docow && !(fp->f_flag & FWRITE)) {
+ 		if (prot & VM_PROT_WRITE) {
+ 			return EPERM;
+ 		}
+@@ -850,7 +854,6 @@ pshm_mmap(
+ 		 */
+ 		alloc_flags = VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE;
+ 	}
+-	docow = false;
+ 
+ 	mapped_size = 0;
+ 	vmk_flags = VM_MAP_KERNEL_FLAGS_NONE;
+@@ -902,7 +905,7 @@ pshm_mmap(
+ 			docow,
+ 			prot,
+ 			max_prot,
+-			VM_INHERIT_SHARE);
++			docow ? VM_INHERIT_COPY : VM_INHERIT_SHARE);
+ 		if (kret != KERN_SUCCESS) {
+ 			goto out_deref;
+ 		}

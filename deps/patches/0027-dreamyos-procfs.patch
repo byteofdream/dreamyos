@@ -1,0 +1,61 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -639,3 +639,8 @@
+ bsd/skywalk/packet/pbufpool.c			optional skywalk
+ bsd/skywalk/packet/pbufpool_kern.c		optional skywalk
+ bsd/dev/cpu_copy_in_cksum_gen.c			optional skywalk
++
++# dreamyOS Linux-compatible process filesystem
++bsd/procfs/vfs.c standard
++bsd/procfs/data.c standard
++bsd/procfs/process.c standard
+--- a/bsd/vfs/vfs_conf.c
++++ b/bsd/vfs/vfs_conf.c
+@@ -102,6 +102,7 @@
+ 
+ /* The XNU File System: XFS-inspired but implemented natively for XNU. */
+ extern  struct vfsops xfs_vfsops;
++extern struct vfsops procfs_vfsops;
+ 
+ #if MOCKFS
+ extern  struct vfsops mockfs_vfsops;
+@@ -122,7 +123,8 @@
+ 	FT_NULLFS = 22,
+ 	FT_BINDFS = 23,
+ 	FT_MOCKFS  = 0x6D6F636B,
+-	FT_XFS     = 0x58465331
++	FT_XFS     = 0x58465331,
++	FT_PROCFS  = 0x50524f43
+ };
+ 
+ int fstypenumstart = FT_BINDFS + 1;
+@@ -243,6 +245,13 @@
+ 		.vfc_sysctl = NULL
+ 	},
+ #endif /* XFS */
++	{
++		.vfc_vfsops = &procfs_vfsops,
++		.vfc_name = "procfs",
++		.vfc_typenum = FT_PROCFS,
++		.vfc_flags = MNT_LOCAL | MNT_RDONLY | MNT_NOSUID | MNT_NOEXEC,
++		.vfc_vfsflags = VFC_VFSGENERICARGS | VFC_VFS64BITREADY | VFC_VFSREADDIR_EXTENDED,
++	},
+ 
+ #if MOCKFS
+ 	/* If we are configured for it, mockfs should always be the last standard entry (and thus the last FS we attempt mountroot with) */
+@@ -361,6 +370,7 @@
+ 
+ /* XNU File System */
+ extern const struct vnodeopv_desc xfs_vnodeop_opv_desc;
++extern const struct vnodeopv_desc procfs_vnodeop_opv_desc;
+ 
+ const struct vnodeopv_desc *vfs_opv_descs[] = {
+ 	&dead_vnodeop_opv_desc,
+@@ -400,6 +410,7 @@
+ 	&bindfs_vnodeop_opv_desc,
+ #endif /* BINDFS */
+ 	&xfs_vnodeop_opv_desc,
++	&procfs_vnodeop_opv_desc,
+ #if MOCKFS
+ 	&mockfs_vnodeop_opv_desc,
+ #endif /* MOCKFS */

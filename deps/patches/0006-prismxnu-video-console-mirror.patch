@@ -1,0 +1,97 @@
+Mirror kernel console output to the framebuffer console ("VGA") when the
+serial port is the selected console.
+
+XNU selects exactly one console for kprintf(): cons_ops_index is either the
+serial console or the video (framebuffer) console.  The prismxnu boot args
+carry "serial=3" (SERIALMODE_OUTPUT | SERIALMODE_INPUT), so
+i386_init.c:PE_init_console() calls switch_to_serial_console() and every
+later character goes to the UART only.
+
+The graphical window is therefore not dead: vcattach() replays the kernel
+message buffer into the framebuffer once, which is why a QEMU GTK window
+shows the first part of the boot and then freezes.  Nothing updates it after
+that replay.
+
+This patch makes _cnputc() additionally draw to the video console when the
+serial console is selected.  vc_live_output is set at the end of vcattach(),
+after the message-buffer replay, so the early log is not drawn twice;
+vcputc_options() itself is a no-op until the video console has been
+initialized (gc_initialized && gc_enabled), so the mirror is safe from the
+first kprintf().  Serial output is unchanged, so the serial log and the
+bring-up init's /dev/console keep working exactly as before.
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 5f92a76..90e1a69 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -260,6 +260,19 @@ _cnputc(char c, bool poll)
+ 	}
+ 
+ 	cons_ops[idx].putc(c, poll);
++
++	/*
++	 * prismxnu: when the serial port is the selected console (serial=...
++	 * with SERIALMODE_OUTPUT) the framebuffer console would otherwise stop
++	 * after vcattach()'s one-time boot-log replay.  Mirror the live stream
++	 * to it too, so a graphical QEMU window keeps showing the kernel log.
++	 * vc_live_output only becomes true after that replay, so the backlog is
++	 * not drawn twice, and vcputc_options() is a no-op until the video
++	 * console is initialized.
++	 */
++	if (__improbable(idx == SERIAL_CONS_OPS && vc_live_output)) {
++		vcputc_options(c, poll);
++	}
+ }
+ 
+ /**
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index c870c02..ef01515 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -118,6 +118,12 @@
+ 
+ struct vc_info vinfo;
+ 
++/*
++ * prismxnu: set once vcattach() has replayed the boot log; serial_console.c
++ * then mirrors live console output to this video console as well.
++ */
++boolean_t vc_live_output = FALSE;
++
+ void noroot_icon_test(void);
+ 
+ 
+@@ -3122,6 +3128,14 @@ vcattach(void)
+ 				vcputc( '\r' );
+ 			}
+ 		}
++
++		/*
++		 * prismxnu: the early boot log has now been replayed into the
++		 * video console.  Let serial_console.c mirror live console
++		 * output here too, so the framebuffer keeps updating even
++		 * though the serial port is the selected console.
++		 */
++		vc_live_output = TRUE;
+ 	}
+ }
+ 
+diff --git a/osfmk/console/video_console.h b/osfmk/console/video_console.h
+index 1bae1d6..de07319 100644
+--- a/osfmk/console/video_console.h
++++ b/osfmk/console/video_console.h
+@@ -76,6 +76,15 @@ typedef struct vc_progress_user_options vc_progress_user_options;
+ void vcputc(char);
+ void vcputc_options(char, bool);
+ 
++/*
++ * prismxnu: true once vcattach() has replayed the early boot log into the
++ * video console.  serial_console.c mirrors later console output to the
++ * framebuffer while this is set, so a graphical window keeps updating even
++ * when the serial console is the selected console (serial=... with
++ * SERIALMODE_OUTPUT).
++ */
++extern boolean_t vc_live_output;
++
+ void video_scroll_up(   void    *start,
+     void    *end,
+     void    *dest );

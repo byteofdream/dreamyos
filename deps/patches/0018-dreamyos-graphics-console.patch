@@ -1,0 +1,170 @@
+Give the GOP to Weston until the console returns to text mode. Route USB diagnostics through the console so mouse clicks cannot scroll the boot log over the desktop.
+
+diff --git a/bsd/dev/i386/km.c b/bsd/dev/i386/km.c
+--- a/bsd/dev/i386/km.c
++++ b/bsd/dev/i386/km.c
+@@ -46,6 +46,7 @@
+ #include <sys/time.h>
+ #include <dev/kmreg_com.h>
+ #include <console/video_console.h>
++#include <kern/locks.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/i386/boot.h>
+ 
+@@ -221,6 +222,24 @@
+ extern struct vc_info vinfo;
+ extern int prism_mouse_state(int *, int *, unsigned int *, unsigned int *);
+ 
++/* Keep mode switches serialized with frame copies. PE releases the text
++ * renderer under vcputc_lock, drains in-flight drawing and pauses progress
++ * callbacks before any compositor pixels reach the framebuffer. */
++static LCK_GRP_DECLARE(dreamy_display_group, "dreamy display");
++static LCK_MTX_DECLARE(dreamy_display_lock, &dreamy_display_group);
++static bool dreamy_graphics;
++static boolean_t dreamy_saved_mirror;
++
++static void
++dreamy_restore_text(void)
++{
++	if (dreamy_graphics) {
++		PE_initialize_console(NULL, kPEAcquireScreen);
++		vc_live_output = dreamy_saved_mirror;
++		dreamy_graphics = false;
++	}
++}
++
+ /* Only the root console may present XRGB8888 frames or rectangles. Never expose
+  * physical addresses or map any kernel pages into the compositor. */
+ static int
+@@ -237,7 +256,9 @@
+ 		return 0;
+ 	}
+ 	if (cmd == DREAMY_TEXT) {
+-		vc_live_output = TRUE;
++		lck_mtx_lock(&dreamy_display_lock);
++		dreamy_restore_text();
++		lck_mtx_unlock(&dreamy_display_lock);
+ 		return 0;
+ 	}
+ 	if (!vinfo.v_baseaddr || vinfo.v_depth != 32 || !vinfo.v_width ||
+@@ -268,16 +289,33 @@
+ 	if (frame->pixels > ~0UL - stride * frame->height) {
+ 		return EINVAL;
+ 	}
+-	vc_live_output = FALSE;
++	lck_mtx_lock(&dreamy_display_lock);
++	bool first = !dreamy_graphics;
++	if (first) {
++		/* Partial updates require an initial, complete graphical frame. */
++		if (cmd != DREAMY_BLIT) {
++			lck_mtx_unlock(&dreamy_display_lock);
++			return EINVAL;
++		}
++		dreamy_saved_mirror = vc_live_output;
++		vc_live_output = FALSE;
++		PE_initialize_console(NULL, kPEReleaseScreen);
++		dreamy_graphics = true;
++	}
++	int error = 0;
+ 	for (unsigned y = 0; y < frame->height; ++y) {
+-		int error = copyin(frame->pixels + y * stride,
++		error = copyin(frame->pixels + y * stride,
+ 		    (void *)(vinfo.v_baseaddr + (top + y) * (unsigned long)vinfo.v_rowbytes + left * 4UL), stride);
+ 		if (error) {
+-			vc_live_output = TRUE;
+-			return error;
++			/* Weston retries failed rectangles with a full frame. */
++			if (first) {
++				dreamy_restore_text();
++			}
++			break;
+ 		}
+ 	}
+-	return 0;
++	lck_mtx_unlock(&dreamy_display_lock);
++	return error;
+ }
+ 
+ int
+diff --git a/osfmk/i386/prism_xhci.c b/osfmk/i386/prism_xhci.c
+--- a/osfmk/i386/prism_xhci.c
++++ b/osfmk/i386/prism_xhci.c
+@@ -45,37 +45,13 @@
+ 
+ #include <IOKit/IOLib.h>
+ 
+-#include <console/serial_protos.h>
+-#include <console/video_console.h>
+-
+ #include <kern/misc_protos.h>
+ 
+ #include <i386/prism_xhci.h>
+ 
+-/*
+- * xhci_log()
+- * ----------
+- * On x86 kprintf() writes straight to PE_kputc.  Once "serial=..."
+- * selects the UART, PE_kputc is the serial port, so kprintf() never
+- * reaches the framebuffer.  A machine with no serial port would then
+- * show nothing at all from this driver.  Format every message once and
+- * feed it through console_write(), which serializes against other
+- * console output and, while the serial port is the selected console,
+- * mirrors the same characters to the framebuffer (serial_console.c).
+- *
+- * If live video mirroring is off (graphics boot), console_write() would
+- * still only reach the UART, so fall back to writing both consoles
+- * directly.
+- */
++/* Always use the selected console. During a graphical session the UART
++ * remains available, but the framebuffer belongs to the compositor. */
+ extern int vsnprintf(char *, size_t, const char *, va_list);
+-extern void serial_putc_options(char, bool);
+-
+-static void
+-xhci_putc(char c)
+-{
+-	vcputc_options(c, true);
+-	serial_putc_options(c, true);
+-}
+ 
+ static void
+ xhci_log(const char *fmt, ...)
+@@ -83,7 +59,6 @@
+ 	char buf[512];
+ 	va_list ap;
+ 	int len;
+-	int i;
+ 
+ 	va_start(ap, fmt);
+ 	len = vsnprintf(buf, sizeof(buf), fmt, ap);
+@@ -96,17 +71,7 @@
+ 		len = (int)sizeof(buf) - 1;
+ 	}
+ 
+-	if (!console_is_serial() || vc_live_output) {
+-		console_write(buf, len);
+-		return;
+-	}
+-
+-	for (i = 0; i < len; i++) {
+-		if (buf[i] == '\n') {
+-			xhci_putc('\r');
+-		}
+-		xhci_putc(buf[i]);
+-	}
++	console_write(buf, len);
+ }
+ 
+ /* ------------------------------------------------------------------ */
+@@ -2776,9 +2741,8 @@
+ 
+ /*
+  * Decode a HID boot-protocol mouse report: buttons, relative X and
+- * relative Y, optionally a wheel byte.  Button presses are logged on
+- * the VGA console (one line per edge, so movement cannot flood it) and
+- * the accumulated position is published for a future userland reader.
++ * relative Y, optionally a wheel byte. Log button edges to the console
++ * and publish the accumulated position for the compositor.
+  */
+ static void
+ xhci_mouse_report(xhci_dev_t *d, const uint8_t *rep, uint32_t len)

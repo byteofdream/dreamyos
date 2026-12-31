@@ -1,0 +1,2688 @@
+The XNU File System ("xfs"), plus the small kernel changes a kext-free boot
+needs to mount it.
+
+There is no Darwin userland in this tree, so a successful boot ends when
+load_init_program() tries to exec /sbin/launchd.  To make that point
+meaningful the root must be a real, mounted filesystem whose read path works
+end to end, and to have something to mount the kernel needs a filesystem that
+does not live in a kext.
+
+xfs is an XFS-inspired filesystem implemented natively against the XNU VFS
+KPI.  It is not Linux XFS: Linux XFS is ~100k lines bound to the Linux buffer
+cache, workqueues and transaction log, whereas the XNU VFS exposes a different
+KPI (vfsops/vnodeops, UBC, buf/buf_strategy).  What is shared is the design:
+a CRC32c-protected superblock, big-endian on-disk metadata, a per-allocation-
+group layout (AGF free-space index, AGI inode index, btrees), 256-byte inodes
+with extent-based data forks, and shortform/block-format directories.  This
+bring-up implements the read path only; every write vnode operation returns
+EROFS and the vfsops advertise MNT_RDONLY.
+
+  bsd/xfs/xfs.h          new: on-disk and in-core structures, block/AG/inode
+                              number arithmetic and the packed on-disk extent
+                              record (big-endian; the XFS_BMBT_* macros expect
+                              a host-order record).
+  bsd/xfs/xfs_subr.c     new: CRC32c, metadata I/O, inode read/iget/iput,
+                              extent-map lookup, and directory enumeration.
+                              "." and ".." are stored on disk like any other
+                              entry and are enumerated verbatim: XNU's namei
+                              resolves them itself (bsd/vfs/vfs_lookup.c), so
+                              synthesising them here would duplicate them.
+  bsd/xfs/xfs_vfsops.c   new: mount/unmount/root/vget/vfs_getattr, registration
+                              as a local read-only filesystem, and a bring-up
+                              self-test run at the end of mount() that lists
+                              the root directory and reads README.xfs,
+                              /sbin/launchd and /etc/motd twice -- once through
+                              the normal VFS read operation (VNOP_READ ->
+                              cluster_read -> blockmap/strategy) and once by
+                              hand straight from the extent map -- and compares
+                              the two CRC32c results.
+  bsd/xfs/xfs_vnops.c    new: the vnode operations (lookup, read, readdir,
+                              getattr, strategy, blockmap, reclaim) and the
+                              vnodeopv descriptor.
+
+  bsd/conf/files                    : build the three xfs objects.
+  bsd/sys/malloc.h                  : an M_XFS malloc type.
+  bsd/vfs/vfs_conf.c                : register xfs_vfsops in vfstbllist with
+                                      VFC_VFSCANMOUNTROOT, so vfs_mountroot()
+                                      offers the boot device to it, and add the
+                                      vnodeopv descriptor.
+  iokit/Kernel/IOService.cpp        : setRootMedia() and publishHiddenMedia()
+                                      assert that IOMedia / IOBlockStorageDriver
+                                      exist.  Both live in IOStorageFamily.kext,
+                                      which a kernel booted from a hand-built
+                                      kernel collection does not have; with no
+                                      IOMedia instances there are no media to
+                                      hide or to record, so tolerate their
+                                      absence instead of asserting.
+  libkern/crypto/corecrypto_sha2.c  : a self-contained SHA-256/384/512 used when
+                                      g_crypto_funcs is NULL.  The real digests
+                                      live in the closed-source
+                                      com.apple.kec.corecrypto kext, yet SHA-2
+                                      is needed before any kext could load:
+                                      VM_KERNEL_ADDRHASH() hashes a kernel
+                                      address while devfs mounts, right after
+                                      the root comes up.  The fallback state
+                                      fits inside the opaque digest context the
+                                      SHA*_CTX already reserve (guarded by
+                                      _Static_assert); the BSD entry points keep
+                                      their signatures.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index b78c73d..78293e1 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -208,6 +208,9 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+ bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
+ bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
+ bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
++bsd/xfs/xfs_subr.c			standard
++bsd/xfs/xfs_vfsops.c			standard
++bsd/xfs/xfs_vnops.c			standard
+ 
+ bsd/miscfs/routefs/routefs_ops.c	optional routefs
+ 
+diff --git a/bsd/sys/malloc.h b/bsd/sys/malloc.h
+index 339ce1b..51572bf 100644
+--- a/bsd/sys/malloc.h
++++ b/bsd/sys/malloc.h
+@@ -134,6 +134,7 @@ __BEGIN_DECLS
+ #define M_LLTABLE       126     /* Link layer table */
+ #define M_CFIL          128     /* Content Filter */
+ #define M_TRACKER       129     /* Tracker socket management */
++#define M_XFS           130     /* XNU File System (xfs) */
+ 
+ ZONE_VIEW_DECLARE(ZV_NAMEI);
+ 
+@@ -148,6 +149,7 @@ ZONE_VIEW_DECLARE(ZV_NAMEI);
+ #define M_UDFNODE       84      /* UDF inodes (udf)*/
+ #define M_UDFMNT        85      /* UDF mount structures (udf)*/
+ #define M_KAUTH         100     /* kauth subsystem (smb) */
++#define M_XFS           130     /* XNU File System (xfs) */
+ 
+ #if PLATFORM_MacOSX
+ 
+diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
+index c12c4cd..1a7d62b 100644
+--- a/bsd/vfs/vfs_conf.c
++++ b/bsd/vfs/vfs_conf.c
+@@ -100,6 +100,9 @@ extern  const struct vfsops routefs_vfsops;
+ extern  struct vfsops nullfs_vfsops;
+ extern struct vfsops bindfs_vfsops;
+ 
++/* The XNU File System: XFS-inspired but implemented natively for XNU. */
++extern  struct vfsops xfs_vfsops;
++
+ #if MOCKFS
+ extern  struct vfsops mockfs_vfsops;
+ extern  int mockfs_mountroot(mount_t, vnode_t, vfs_context_t);
+@@ -118,7 +121,8 @@ enum fs_type_num {
+ 	FT_ROUTEFS = 21,
+ 	FT_NULLFS = 22,
+ 	FT_BINDFS = 23,
+-	FT_MOCKFS  = 0x6D6F636B
++	FT_MOCKFS  = 0x6D6F636B,
++	FT_XFS     = 0x58465331
+ };
+ 
+ int fstypenumstart = FT_BINDFS + 1;
+@@ -221,6 +225,25 @@ static struct vfstable vfstbllist[] = {
+ 	},
+ #endif /* BINDFS */
+ 
++#if 1 /* XFS */
++	{
++		.vfc_vfsops = &xfs_vfsops,
++		.vfc_name = "xfs",
++		.vfc_typenum = FT_XFS,
++		.vfc_refcount = 0,
++		.vfc_flags = MNT_LOCAL | MNT_RDONLY,
++		.vfc_mountroot = NULL,
++		.vfc_next = NULL,
++		.vfc_reserved1 = 0,
++		.vfc_reserved2 = 0,
++		/* VFC_VFSCANMOUNTROOT lets vfs_mountroot() offer /dev/md0 to us. */
++		.vfc_vfsflags = VFC_VFSGENERICARGS | VFC_VFS64BITREADY | VFC_VFSCANMOUNTROOT,
++		.vfc_descptr = NULL,
++		.vfc_descsize = 0,
++		.vfc_sysctl = NULL
++	},
++#endif /* XFS */
++
+ #if MOCKFS
+ 	/* If we are configured for it, mockfs should always be the last standard entry (and thus the last FS we attempt mountroot with) */
+ 	{
+@@ -336,6 +359,9 @@ extern const struct vnodeopv_desc mockfs_vnodeop_opv_desc;
+ extern const struct vnodeopv_desc nullfs_vnodeop_opv_desc;
+ extern const struct vnodeopv_desc bindfs_vnodeop_opv_desc;
+ 
++/* XNU File System */
++extern const struct vnodeopv_desc xfs_vnodeop_opv_desc;
++
+ const struct vnodeopv_desc *vfs_opv_descs[] = {
+ 	&dead_vnodeop_opv_desc,
+ #if FIFO && SOCKETS
+@@ -373,6 +399,7 @@ const struct vnodeopv_desc *vfs_opv_descs[] = {
+ #if BINDFS
+ 	&bindfs_vnodeop_opv_desc,
+ #endif /* BINDFS */
++	&xfs_vnodeop_opv_desc,
+ #if MOCKFS
+ 	&mockfs_vnodeop_opv_desc,
+ #endif /* MOCKFS */
+diff --git a/bsd/xfs/xfs.h b/bsd/xfs/xfs.h
+new file mode 100644
+index 0000000..f80d8bc
+--- /dev/null
++++ b/bsd/xfs/xfs.h
+@@ -0,0 +1,336 @@
++/*
++ * Copyright (c) 2026 The prismxnu authors.
++ *
++ * XNU File System ("xfs") - an XFS-inspired filesystem written natively
++ * against the XNU VFS KPI.
++ *
++ * This is not Linux XFS.  Linux XFS is ~100k lines bound to the Linux
++ * buffer/page cache, workqueues and transaction log; the XNU VFS exposes a
++ * different KPI (vfsops/vnodeops, UBC, buf/buf_strategy).  What is shared is
++ * the *design*: a superblock with a CRC32c, a per-allocation-group layout
++ * (AGF free-space index, AGI inode index, btrees), big-endian on-disk
++ * metadata, and extent-based file data.  Everything below is implemented
++ * from scratch for XNU.
++ *
++ * Layout of one allocation group (agblocks 4 KiB blocks):
++ *
++ *   agblock 0                  xfs_sb          superblock      ('XFSB')
++ *   agblock 1                  xfs_agf         free space hdr  ('XAGF')
++ *   agblock 2                  xfs_agi         inode hdr       ('XAGI')
++ *   agblock 3                  (spare, AGFL)
++ *   agblock 4                  bnobt leaf      ('ABTB')
++ *   agblock 5                  inobt leaf      ('IABT')
++ *   agblock XFS_AG_INODE_START inode chunks    ('IN' per inode)
++ *
++ * All on-disk metadata is big-endian; CRC32c covers each metadata block with
++ * its own CRC field zeroed.
++ */
++
++#ifndef _BSD_XFS_XFS_H_
++#define _BSD_XFS_XFS_H_
++
++#include <sys/param.h>
++#include <sys/types.h>
++#include <sys/vnode.h>
++#include <sys/mount_internal.h>
++#include <sys/buf.h>
++#include <kern/locks.h>
++
++typedef uint64_t xfs_ino_t;
++typedef uint64_t xfs_fsblock_t;
++typedef uint64_t xfs_fileoff_t;
++
++#define XFS_BLOCKSIZE           4096
++#define XFS_BLOCK_SHIFT         12
++#define XFS_SECTOR_SIZE         512
++#define XFS_SECTORS_PER_BLOCK   (XFS_BLOCKSIZE / XFS_SECTOR_SIZE)
++
++/* metadata magic numbers (big-endian on disk) */
++#define XFS_SB_MAGIC            0x58465342U     /* 'XFSB' */
++#define XFS_AGF_MAGIC           0x58414746U     /* 'XAGF' */
++#define XFS_AGI_MAGIC           0x58414749U     /* 'XAGI' */
++#define XFS_BNOBT_MAGIC         0x41425442U     /* 'ABTB' */
++#define XFS_INOBT_MAGIC         0x49414254U     /* 'IABT' */
++#define XFS_DINODE_MAGIC        0x494E5546U     /* 'INUF' */
++#define XFS_DIR2_SF_MAGIC       0x58444933U     /* 'XDI3' */
++#define XFS_DIR2_BLOCK_MAGIC    0x58444233U     /* 'XDB3' */
++#define XFS_BMAP_MAGIC          0x424D4150U     /* 'BMAP' */
++
++/* superblock / inode versions */
++#define XFS_SB_VERSION          5
++#define XFS_DINODE_VERSION      3
++
++/* inode data fork formats */
++#define XFS_DINODE_FMT_LOCAL    1       /* data inside the inode */
++#define XFS_DINODE_FMT_EXTENTS  2       /* extent list in the inode */
++#define XFS_DINODE_FMT_BTREE    3       /* not implemented */
++
++#define XFS_INODESIZE           256
++#define XFS_INOPB               (XFS_BLOCKSIZE / XFS_INODESIZE)  /* 16 */
++#define XFS_INOPBLOG            4
++#define XFS_MAX_AGBITS          31
++#define XFS_AGBLKLOG            10      /* ceil(log2(agblocks)), agblocks=1024 */
++#define XFS_AG_INODE_START      6       /* first agblock of the inode area */
++#define XFS_ROOT_INO            ((xfs_ino_t)XFS_AG_INODE_START << XFS_INOPBLOG)
++
++/* inode number <-> location */
++#define XFS_INO_TO_AGNO(mp, ino)        ((uint32_t)((ino) >> ((mp)->x_agblklog + XFS_INOPBLOG)))
++#define XFS_INO_TO_AGINO(mp, ino)       ((uint32_t)((ino) & ((((xfs_ino_t)1) << ((mp)->x_agblklog + XFS_INOPBLOG)) - 1)))
++#define XFS_AGINO_TO_AGBNO(agino)       ((uint32_t)((agino) >> XFS_INOPBLOG))
++#define XFS_AGINO_TO_OFFSET(agino)      ((uint32_t)((agino) & (XFS_INOPB - 1)))
++#define XFS_AGB_TO_FSB(mp, agno, agbno) (((xfs_fsblock_t)(agno) << (mp)->x_agblklog) | (agbno))
++
++/* directory entry file types (DT_*) */
++#define XFS_DIR3_FT_UNKNOWN     0
++#define XFS_DIR3_FT_REG_FILE    1
++#define XFS_DIR3_FT_DIR         2
++#define XFS_DIR3_FT_CHRDEV      3
++#define XFS_DIR3_FT_BLKDEV      4
++#define XFS_DIR3_FT_FIFO        5
++#define XFS_DIR3_FT_SOCK        6
++#define XFS_DIR3_FT_SYMLINK     7
++
++/* ------------------------------------------------------------------------ */
++/* On-disk structures (big-endian)                                          */
++/* ------------------------------------------------------------------------ */
++
++struct xfs_sb {
++	uint32_t sb_magicnum;
++	uint32_t sb_versionnum;
++	uint32_t sb_blocksize;
++	uint32_t sb_sectsize;
++	uint64_t sb_dblocks;            /* total data blocks */
++	uint32_t sb_agblocks;           /* blocks per AG */
++	uint32_t sb_agcount;            /* number of AGs */
++	uint32_t sb_inodesize;
++	uint32_t sb_inopblog;           /* log2(inodes per block) */
++	uint32_t sb_agblklog;           /* log2(agblocks) */
++	uint64_t sb_rootino;            /* root inode number */
++	uint32_t sb_icount;             /* allocated inodes */
++	uint32_t sb_ifree;              /* free inodes */
++	uint32_t sb_fdblocks;           /* free data blocks (lo) */
++	uint32_t sb_fdblocks_hi;
++	uint32_t sb_features;
++	uint32_t sb_crc;                /* CRC32c over the block, field = 0 */
++	uint8_t  sb_uuid[16];
++	char     sb_fname[12];
++	char     sb_label[24];
++	uint8_t  sb_pad[4096 - (4 * 15 + 8 * 2 + 16 + 12 + 24)];
++} __attribute__((__packed__));
++
++struct xfs_agf {
++	uint32_t agf_magicnum;
++	uint32_t agf_versionnum;
++	uint32_t agf_seqno;
++	uint32_t agf_length;
++	uint32_t agf_bnobt_root;
++	uint32_t agf_bnobt_level;
++	uint32_t agf_freeblks;          /* free blocks (lo) */
++	uint32_t agf_freeblks_hi;
++	uint32_t agf_longest;           /* longest free extent, blocks */
++	uint32_t agf_btreeblks;
++	uint32_t agf_crc;
++	uint8_t  agf_pad[4096 - (4 * 11)];
++} __attribute__((__packed__));
++
++struct xfs_agi {
++	uint32_t agi_magicnum;
++	uint32_t agi_versionnum;
++	uint32_t agi_seqno;
++	uint32_t agi_length;
++	uint32_t agi_count;             /* allocated inodes in AG */
++	uint32_t agi_root;              /* root inode number (whole fs) */
++	uint32_t agi_inobt_root;
++	uint32_t agi_inobt_level;
++	uint32_t agi_freecount;
++	uint32_t agi_crc;
++	uint8_t  agi_pad[4096 - (4 * 10)];
++} __attribute__((__packed__));
++
++/* free-space btree leaf record: a free extent */
++struct xfs_bnobt_rec {
++	uint32_t ar_startblock;
++	uint32_t ar_blockcount;
++} __attribute__((__packed__));
++
++struct xfs_bnobt_block {
++	uint32_t bt_magic;
++	uint16_t bt_level;
++	uint16_t bt_numrecs;
++	uint32_t bt_leftsib;
++	uint32_t bt_rightsib;
++	uint32_t bt_crc;
++	uint8_t  bt_recs[4096 - 20];
++} __attribute__((__packed__));
++
++/* inode btree leaf record: an inode chunk */
++struct xfs_inobt_rec {
++	uint32_t ir_startino;           /* first agino in the chunk */
++	uint32_t ir_freecount;
++	uint64_t ir_free;               /* one bit per inode, 1 = free */
++} __attribute__((__packed__));
++
++struct xfs_inobt_block {
++	uint32_t bt_magic;
++	uint16_t bt_level;
++	uint16_t bt_numrecs;
++	uint32_t bt_leftsib;
++	uint32_t bt_rightsib;
++	uint32_t bt_crc;
++	uint8_t  bt_recs[4096 - 20];
++} __attribute__((__packed__));
++
++/* on-disk extent record: 16 bytes, XFS-style packed */
++struct xfs_bmbt_rec {
++	uint64_t l0;                    /* bit 127..64 */
++	uint64_t l1;                    /* bit 63..0  */
++} __attribute__((__packed__));
++
++#define XFS_BMBT_STARTBLOCK(r)  ((xfs_fsblock_t)(((r).l0 >> 9)))
++#define XFS_BMBT_STARTOFF(r)    ((xfs_fileoff_t)((((r).l0 & 0x1ff) << 43) | ((r).l1 >> 21)))
++#define XFS_BMBT_BLOCKCOUNT(r)  ((uint32_t)((r).l1 & 0x1fffff))
++
++struct xfs_dinode {
++	uint32_t di_magic;
++	uint16_t di_mode;               /* BSD mode bits (S_IFMT | perms) */
++	uint8_t  di_version;
++	uint8_t  di_format;             /* XFS_DINODE_FMT_* */
++	uint16_t di_nlink;
++	uint16_t di_pad0;
++	uint64_t di_size;
++	uint32_t di_uid;
++	uint32_t di_gid;
++	uint32_t di_atime;
++	uint32_t di_mtime;
++	uint32_t di_ctime;
++	uint32_t di_nextents;
++	uint32_t di_gen;
++	uint32_t di_crc;
++	uint32_t di_flags;
++	uint8_t  di_data[0];            /* extents (16 B each) or local data */
++} __attribute__((__packed__));
++
++#define XFS_DINODE_CORE_SIZE    (offsetof(struct xfs_dinode, di_data))
++
++/* shortform directory header (format == LOCAL) */
++struct xfs_dir2_sf_hdr {
++	uint32_t sf_magic;
++	uint16_t sf_count;              /* number of entries */
++	uint16_t sf_pad;
++	uint8_t  sf_data[0];            /* entries follow */
++} __attribute__((__packed__));
++
++/* one shortform directory entry */
++struct xfs_dir2_sf_entry {
++	uint64_t se_ino;
++	uint16_t se_namelen;
++	uint8_t  se_ftype;
++	uint8_t  se_pad;
++	char     se_name[0];
++} __attribute__((__packed__));
++
++/* directory data block (format == EXTENTS and S_IFDIR) */
++struct xfs_dir2_data_hdr {
++	uint32_t dh_magic;
++	uint32_t dh_bestfree;           /* unused in this implementation */
++	uint8_t  dh_data[0];
++} __attribute__((__packed__));
++
++struct xfs_dir2_data_entry {
++	uint64_t de_ino;
++	uint16_t de_namelen;
++	uint8_t  de_ftype;
++	uint8_t  de_pad;
++	char     de_name[0];
++} __attribute__((__packed__));
++
++#define XFS_DIR2_DATA_ENTSIZE(namelen) \
++	(sizeof(struct xfs_dir2_data_entry) + (namelen) + 1 /* NUL */)
++
++/* ------------------------------------------------------------------------ */
++/* In-core structures                                                       */
++/* ------------------------------------------------------------------------ */
++
++struct xfs_extent {
++	xfs_fsblock_t   xe_startblock;
++	xfs_fileoff_t   xe_startoff;    /* in blocks */
++	uint32_t        xe_blockcount;
++};
++
++struct xfs_inode {
++	xfs_ino_t               i_ino;
++	struct xfs_mount        *i_mount;
++	uint16_t                i_mode;
++	uint16_t                i_nlink;
++	uint32_t                i_uid;
++	uint32_t                i_gid;
++	uint32_t                i_atime;
++	uint32_t                i_mtime;
++	uint32_t                i_ctime;
++	uint64_t                i_size;         /* bytes */
++	uint32_t                i_gen;
++	uint8_t                 i_format;
++	uint32_t                i_nextents;
++	struct xfs_extent       *i_extents;     /* kmem-backed, i_nextents long */
++	uint8_t                 *i_data;        /* local (shortform dir) data */
++	uint32_t                i_datalen;
++	vnode_t                 i_vnode;
++	uint32_t                i_refcnt;
++	struct xfs_inode       *i_hashnext;      /* in-core inode hash chain */
++};
++
++struct xfs_ag {
++	uint32_t        xa_agno;
++	uint32_t        xa_length;
++	uint32_t        xa_bnobt_root;
++	uint32_t        xa_inobt_root;
++	struct xfs_bnobt_rec *xa_frextents;     /* optional index */
++	uint32_t        xa_nfrextents;
++};
++
++struct xfs_mount {
++	mount_t                 x_mount;        /* back pointer, NULL until mount */
++	struct vfsstatfs       *x_statfs;
++	vnode_t                 x_devvp;
++	uint32_t                x_bsize;
++	uint64_t                x_dblocks;
++	uint32_t                x_agcount;
++	uint32_t                x_agblocks;
++	uint32_t                x_agblklog;
++	uint32_t                x_inodesize;
++	uint32_t                x_inopblog;
++	uint32_t                x_icount;
++	uint32_t                x_ifree;
++	uint64_t                x_fdblocks;
++	xfs_ino_t               x_rootino;
++	uint8_t                 x_uuid[16];
++	char                    x_label[25];
++	struct xfs_ag          *x_ags;
++	lck_mtx_t               x_ihashlock;    /* protects the in-core inode hash */
++	uint32_t                x_ihashmask;
++	struct xfs_inode      **x_ihash;
++	uint32_t                x_flags;
++};
++
++/* mount state */
++#define XFS_MOUNT_RDONLY        0x0001
++
++extern struct vfsops xfs_vfsops;
++extern const struct vnodeopv_desc xfs_vnodeop_opv_desc;
++
++/* xfs_subr.c */
++extern uint32_t xfs_crc32c(uint32_t crc, const void *buf, size_t len);
++extern errno_t xfs_read_meta(struct xfs_mount *mp, xfs_fsblock_t bno, void *buf, size_t len);
++extern errno_t xfs_write_meta(struct xfs_mount *mp, xfs_fsblock_t bno, void *buf, size_t len);
++extern int xfs_sb_validate(struct xfs_mount *mp, const struct xfs_sb *sb);
++extern void xfs_sb_to_mount(struct xfs_mount *mp, const struct xfs_sb *sb);
++extern int xfs_iget(struct xfs_mount *mp, xfs_ino_t ino, struct xfs_inode **ipp);
++extern void xfs_iput(struct xfs_inode *ip);
++extern int xfs_bmap_lookup(struct xfs_inode *ip, xfs_fileoff_t off, xfs_fsblock_t *bno, uint32_t *len);
++extern int xfs_dir_read(struct xfs_inode *dip, uint32_t index, xfs_ino_t *inop, uint8_t *ftypep, char *name, size_t *namelenp);
++extern int xfs_dir_lookupname(struct xfs_inode *dip, const char *name, size_t namelen, xfs_ino_t *inop, uint8_t *ftypep);
++
++/* helpers shared by vnops */
++extern int xfs_inode_to_vnode(struct xfs_inode *ip, vnode_t *vpp);
++
++#endif /* _BSD_XFS_XFS_H_ */
+diff --git a/bsd/xfs/xfs_subr.c b/bsd/xfs/xfs_subr.c
+new file mode 100644
+index 0000000..f01440d
+--- /dev/null
++++ b/bsd/xfs/xfs_subr.c
+@@ -0,0 +1,532 @@
++/*
++ * Copyright (c) 2026 The prismxnu authors.
++ *
++ * xfs_subr.c - metadata I/O, inode handling, extent maps and directories for
++ * the XNU File System.  See xfs.h for the on-disk layout.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/types.h>
++#include <sys/errno.h>
++#include <sys/malloc.h>
++#include <sys/kauth.h>
++#include <sys/uio.h>
++#include <sys/uio_internal.h>
++#include <sys/namei.h>
++#include <sys/dirent.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <sys/mount_internal.h>
++#include <sys/ubc.h>
++
++#include <libkern/OSByteOrder.h>
++#include <libkern/libkern.h>
++#include <kern/assert.h>
++#include <kern/debug.h>
++#include <kern/kalloc.h>
++#include <kern/zalloc.h>
++
++#include "xfs.h"
++
++/* ------------------------------------------------------------------------ */
++/* CRC32c (Castagnoli), reflected, as used by XFS metadata                  */
++/* ------------------------------------------------------------------------ */
++
++uint32_t
++xfs_crc32c(uint32_t crc, const void *buf, size_t len)
++{
++	static const uint32_t poly = 0x82F63B78U;
++	const uint8_t *p = (const uint8_t *)buf;
++
++	crc = ~crc;
++	while (len--) {
++		crc ^= *p++;
++		for (int i = 0; i < 8; i++) {
++			crc = (crc >> 1) ^ (poly & (uint32_t) - (int32_t)(crc & 1));
++		}
++	}
++	return ~crc;
++}
++
++/* ------------------------------------------------------------------------ */
++/* Raw metadata I/O on the backing device                                   */
++/* ------------------------------------------------------------------------ */
++
++errno_t
++xfs_read_meta(struct xfs_mount *mp, xfs_fsblock_t bno, void *buf, size_t len)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	kauth_cred_t cred = vfs_context_ucred(ctx);
++	off_t offset = (off_t)(bno << XFS_BLOCK_SHIFT);
++	int resid = 0;
++	errno_t err;
++
++	err = vn_rdwr(UIO_READ, mp->x_devvp, (caddr_t)buf, (int)len, offset,
++	    UIO_SYSSPACE, IO_NODELOCKED, cred, &resid, NULL);
++	if (err == 0 && resid != 0) {
++		err = EIO;
++	}
++	return err;
++}
++
++errno_t
++xfs_write_meta(struct xfs_mount *mp, xfs_fsblock_t bno, void *buf, size_t len)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	kauth_cred_t cred = vfs_context_ucred(ctx);
++	off_t offset = (off_t)(bno << XFS_BLOCK_SHIFT);
++	int resid = 0;
++	errno_t err;
++
++	if (mp->x_flags & XFS_MOUNT_RDONLY) {
++		return EROFS;
++	}
++
++	err = vn_rdwr(UIO_WRITE, mp->x_devvp, (caddr_t)buf, (int)len, offset,
++	    UIO_SYSSPACE, IO_NODELOCKED, cred, &resid, NULL);
++	if (err == 0 && resid != 0) {
++		err = EIO;
++	}
++	return err;
++}
++
++/* ------------------------------------------------------------------------ */
++/* Mounted superblock / AG validation                                       */
++/* ------------------------------------------------------------------------ */
++
++/*
++ * Validate and copy a freshly read superblock into the in-core mount.  Returns
++ * 0 if the block really is an XFS superblock this implementation understands.
++ */
++int
++xfs_sb_validate(struct xfs_mount *mp, const struct xfs_sb *sb)
++{
++	char magic[5];
++
++	if (OSSwapBigToHostInt32(sb->sb_magicnum) != XFS_SB_MAGIC) {
++		return EINVAL;
++	}
++	memcpy(magic, "XFSB", 5);
++	if (OSSwapBigToHostInt32(sb->sb_blocksize) != XFS_BLOCKSIZE) {
++		return EINVAL;
++	}
++	if (OSSwapBigToHostInt32(sb->sb_versionnum) > XFS_SB_VERSION) {
++		return EINVAL;
++	}
++	if (OSSwapBigToHostInt32(sb->sb_inodesize) != XFS_INODESIZE) {
++		return EINVAL;
++	}
++	if (OSSwapBigToHostInt32(sb->sb_inopblog) != XFS_INOPBLOG) {
++		return EINVAL;
++	}
++	return 0;
++}
++
++void
++xfs_sb_to_mount(struct xfs_mount *mp, const struct xfs_sb *sb)
++{
++	mp->x_bsize     = OSSwapBigToHostInt32(sb->sb_blocksize);
++	mp->x_dblocks   = OSSwapBigToHostInt64(sb->sb_dblocks);
++	mp->x_agblocks  = OSSwapBigToHostInt32(sb->sb_agblocks);
++	mp->x_agcount   = OSSwapBigToHostInt32(sb->sb_agcount);
++	mp->x_inodesize = OSSwapBigToHostInt32(sb->sb_inodesize);
++	mp->x_inopblog  = OSSwapBigToHostInt32(sb->sb_inopblog);
++	mp->x_agblklog  = OSSwapBigToHostInt32(sb->sb_agblklog);
++	mp->x_rootino   = OSSwapBigToHostInt64(sb->sb_rootino);
++	mp->x_icount    = OSSwapBigToHostInt32(sb->sb_icount);
++	mp->x_ifree      = OSSwapBigToHostInt32(sb->sb_ifree);
++	mp->x_fdblocks  = ((uint64_t)OSSwapBigToHostInt32(sb->sb_fdblocks_hi) << 32) |
++	    OSSwapBigToHostInt32(sb->sb_fdblocks);
++	memcpy(mp->x_uuid, sb->sb_uuid, sizeof(mp->x_uuid));
++	memcpy(mp->x_label, sb->sb_label, 24);
++	mp->x_label[24] = '\0';
++}
++
++/* ------------------------------------------------------------------------ */
++/* Inodes                                                                   */
++/* ------------------------------------------------------------------------ */
++
++static struct xfs_inode *
++xfs_inode_alloc(void)
++{
++	return kalloc_type(struct xfs_inode, Z_WAITOK | Z_ZERO);
++}
++
++static void
++xfs_inode_free(struct xfs_inode *ip)
++{
++	if (ip->i_extents) {
++		kfree_data(ip->i_extents,
++		    ip->i_nextents * sizeof(struct xfs_extent));
++	}
++	if (ip->i_data) {
++		kfree_data(ip->i_data, ip->i_datalen ? ip->i_datalen : 1);
++	}
++	kfree_type(struct xfs_inode, ip);
++}
++
++/*
++ * Read a single on-disk inode into a freshly allocated in-core inode.  The
++ * inode is not placed in the in-core hash; xfs_iget() does that.
++ */
++static int
++xfs_inode_read(struct xfs_mount *mp, xfs_ino_t ino, struct xfs_inode **ipp)
++{
++	struct xfs_inode *ip;
++	struct xfs_dinode *dip;
++	uint8_t *block = NULL;
++	uint32_t agno, agino, agbno, off, core;
++	xfs_fsblock_t fsb;
++	uint32_t nextents, i;
++	int err = 0;
++
++	agno  = XFS_INO_TO_AGNO(mp, ino);
++	agino = XFS_INO_TO_AGINO(mp, ino);
++	agbno = XFS_AGINO_TO_AGBNO(agino);
++	off   = XFS_AGINO_TO_OFFSET(agino);
++	fsb   = XFS_AGB_TO_FSB(mp, agno, agbno);
++
++	block = kalloc_data(XFS_BLOCKSIZE, Z_WAITOK | Z_ZERO);
++	if (block == NULL) {
++		return ENOMEM;
++	}
++	err = xfs_read_meta(mp, fsb, block, XFS_BLOCKSIZE);
++	if (err) {
++		goto out;
++	}
++
++	dip = (struct xfs_dinode *)(void *)(block + off * XFS_INODESIZE);
++	if (OSSwapBigToHostInt32(dip->di_magic) != XFS_DINODE_MAGIC) {
++		err = EINVAL;
++		goto out;
++	}
++
++	ip = xfs_inode_alloc();
++	if (ip == NULL) {
++		err = ENOMEM;
++		goto out;
++	}
++
++	ip->i_mount    = mp;
++	ip->i_ino      = ino;
++	ip->i_mode     = OSSwapBigToHostInt16(dip->di_mode);
++	ip->i_nlink    = OSSwapBigToHostInt16(dip->di_nlink);
++	ip->i_uid      = OSSwapBigToHostInt32(dip->di_uid);
++	ip->i_gid      = OSSwapBigToHostInt32(dip->di_gid);
++	ip->i_atime    = OSSwapBigToHostInt32(dip->di_atime);
++	ip->i_mtime    = OSSwapBigToHostInt32(dip->di_mtime);
++	ip->i_ctime    = OSSwapBigToHostInt32(dip->di_ctime);
++	ip->i_size     = OSSwapBigToHostInt64(dip->di_size);
++	ip->i_gen      = OSSwapBigToHostInt32(dip->di_gen);
++	ip->i_format   = dip->di_format;
++	nextents       = OSSwapBigToHostInt32(dip->di_nextents);
++	ip->i_nextents = nextents;
++	ip->i_refcnt   = 1;
++
++	core = XFS_DINODE_CORE_SIZE;
++
++	if (ip->i_format == XFS_DINODE_FMT_LOCAL) {
++		if (ip->i_size > (XFS_INODESIZE - core)) {
++			err = EINVAL;
++			goto bad;
++		}
++		ip->i_datalen = (uint32_t)ip->i_size;
++		ip->i_data = kalloc_data(ip->i_datalen ? ip->i_datalen : 1,
++		    Z_WAITOK | Z_ZERO);
++		if (ip->i_data == NULL) {
++			err = ENOMEM;
++			goto bad;
++		}
++		memcpy(ip->i_data, block + off * XFS_INODESIZE + core, ip->i_datalen);
++	} else if (ip->i_format == XFS_DINODE_FMT_EXTENTS) {
++		if (nextents > (XFS_INODESIZE - core) / sizeof(struct xfs_bmbt_rec)) {
++			err = EINVAL;
++			goto bad;
++		}
++		if (nextents) {
++			ip->i_extents = kalloc_data(
++				nextents * sizeof(struct xfs_extent),
++				Z_WAITOK | Z_ZERO);
++			if (ip->i_extents == NULL) {
++				err = ENOMEM;
++				goto bad;
++			}
++			const struct xfs_bmbt_rec *rec =
++			    (const struct xfs_bmbt_rec *)(const void *)
++			    (block + off * XFS_INODESIZE + core);
++			for (i = 0; i < nextents; i++) {
++				struct xfs_bmbt_rec r;
++
++				/*
++				 * The on-disk record is big-endian; the
++				 * XFS_BMBT_* macros all want host order.
++				 */
++				r.l0 = OSSwapBigToHostInt64(rec[i].l0);
++				r.l1 = OSSwapBigToHostInt64(rec[i].l1);
++				ip->i_extents[i].xe_startblock = XFS_BMBT_STARTBLOCK(r);
++				ip->i_extents[i].xe_startoff  = XFS_BMBT_STARTOFF(r);
++				ip->i_extents[i].xe_blockcount = XFS_BMBT_BLOCKCOUNT(r);
++			}
++		}
++	} else {
++		err = EINVAL;           /* BTREE data forks are not implemented yet */
++		goto bad;
++	}
++
++	for (i = 0; i < ip->i_nextents; i++) {
++		if (ip->i_extents[i].xe_blockcount == 0 ||
++		    ip->i_extents[i].xe_startblock + ip->i_extents[i].xe_blockcount >
++		    mp->x_dblocks) {
++			err = EINVAL;
++			goto bad;
++		}
++	}
++
++	*ipp = ip;
++	err = 0;
++	goto out;
++bad:
++	xfs_inode_free(ip);
++out:
++	if (block) {
++		kfree_data(block, XFS_BLOCKSIZE);
++	}
++	return err;
++}
++
++int
++xfs_iget(struct xfs_mount *mp, xfs_ino_t ino, struct xfs_inode **ipp)
++{
++	struct xfs_inode *ip, *nip;
++	uint32_t bucket;
++	int err;
++
++	*ipp = NULL;
++
++	if (ino == 0 || ino >= (mp->x_dblocks << XFS_INOPBLOG)) {
++		return EINVAL;
++	}
++
++	bucket = (uint32_t)(ino & mp->x_ihashmask);
++
++	lck_mtx_lock(&mp->x_ihashlock);
++	for (ip = mp->x_ihash[bucket]; ip != NULL; ip = ip->i_hashnext) {
++		if (ip->i_ino == ino) {
++			ip->i_refcnt++;
++			lck_mtx_unlock(&mp->x_ihashlock);
++			*ipp = ip;
++			return 0;
++		}
++	}
++	lck_mtx_unlock(&mp->x_ihashlock);
++
++	err = xfs_inode_read(mp, ino, &nip);
++	if (err) {
++		return err;
++	}
++
++	lck_mtx_lock(&mp->x_ihashlock);
++	for (ip = mp->x_ihash[bucket]; ip != NULL; ip = ip->i_hashnext) {
++		if (ip->i_ino == ino) {
++			/* Someone raced us here; use their inode. */
++			ip->i_refcnt++;
++			lck_mtx_unlock(&mp->x_ihashlock);
++			xfs_inode_free(nip);
++			*ipp = ip;
++			return 0;
++		}
++	}
++	nip->i_hashnext = mp->x_ihash[bucket];
++	mp->x_ihash[bucket] = nip;
++	lck_mtx_unlock(&mp->x_ihashlock);
++
++	*ipp = nip;
++	return 0;
++}
++
++void
++xfs_iput(struct xfs_inode *ip)
++{
++	struct xfs_mount *mp;
++	struct xfs_inode **prevp;
++	uint32_t bucket;
++
++	if (ip == NULL) {
++		return;
++	}
++	mp = ip->i_mount;
++	if (mp == NULL) {
++		xfs_inode_free(ip);
++		return;
++	}
++
++	bucket = (uint32_t)(ip->i_ino & mp->x_ihashmask);
++
++	lck_mtx_lock(&mp->x_ihashlock);
++	if (ip->i_refcnt > 1) {
++		ip->i_refcnt--;
++		lck_mtx_unlock(&mp->x_ihashlock);
++		return;
++	}
++	/* Drop it from the hash and free it. */
++	for (prevp = &mp->x_ihash[bucket]; *prevp != NULL; prevp = &(*prevp)->i_hashnext) {
++		if (*prevp == ip) {
++			*prevp = ip->i_hashnext;
++			break;
++		}
++	}
++	ip->i_vnode = NULL;
++	lck_mtx_unlock(&mp->x_ihashlock);
++
++	xfs_inode_free(ip);
++}
++
++
++/*
++ * Map a file block offset to a filesystem block number.  Returns 0 on
++ * success, ENOENT for a hole (which we treat as sparse zeroes).
++ */
++int
++xfs_bmap_lookup(struct xfs_inode *ip, xfs_fileoff_t off,
++    xfs_fsblock_t *bno, uint32_t *len)
++{
++	uint32_t i;
++
++	for (i = 0; i < ip->i_nextents; i++) {
++		struct xfs_extent *xe = &ip->i_extents[i];
++		if (off >= xe->xe_startoff &&
++		    off < xe->xe_startoff + xe->xe_blockcount) {
++			*bno = xe->xe_startblock + (off - xe->xe_startoff);
++			*len = (uint32_t)(xe->xe_startoff + xe->xe_blockcount - off);
++			return 0;
++		}
++	}
++	return ENOENT;
++}
++
++/* ------------------------------------------------------------------------ */
++/* Directories                                                              */
++/* ------------------------------------------------------------------------ */
++
++/*
++ * Enumerate directory entries.  'index' selects the index-th entry stored in
++ * the directory (0 is its first entry).  Returns 0 and fills in the entry, or
++ * ENOENT when the index is past the end.
++ *
++ * "." and ".." are stored on disk like any other entry; XNU's namei resolves
++ * them itself (bsd/vfs/vfs_lookup.c), so they are enumerated here verbatim
++ * rather than being synthesised.
++ */
++int
++xfs_dir_read(struct xfs_inode *dip, uint32_t index, xfs_ino_t *inop,
++    uint8_t *ftypep, char *name, size_t *namelenp)
++{
++	struct xfs_mount *mp = dip->i_mount;
++
++	if (dip->i_format == XFS_DINODE_FMT_LOCAL) {
++		struct xfs_dir2_sf_hdr *sf = (struct xfs_dir2_sf_hdr *)(void *)dip->i_data;
++		uint8_t *p, *end;
++		uint32_t n = 0;
++
++		if (dip->i_datalen < sizeof(struct xfs_dir2_sf_hdr) ||
++		    OSSwapBigToHostInt32(sf->sf_magic) != XFS_DIR2_SF_MAGIC) {
++			return ENOENT;
++		}
++		p = sf->sf_data;
++		end = dip->i_data + dip->i_datalen;
++		while (p + sizeof(struct xfs_dir2_sf_entry) <= end) {
++			struct xfs_dir2_sf_entry *e = (struct xfs_dir2_sf_entry *)(void *)p;
++			uint16_t nlen = OSSwapBigToHostInt16(e->se_namelen);
++			size_t rec = sizeof(struct xfs_dir2_sf_entry) + nlen;
++			if (nlen == 0 || p + rec > end) {
++				break;
++			}
++			if (n == index) {
++				memcpy(name, e->se_name, nlen);
++				name[nlen] = '\0';
++				*namelenp = nlen;
++				*inop = OSSwapBigToHostInt64(e->se_ino);
++				*ftypep = e->se_ftype;
++				return 0;
++			}
++			n++;
++			p += rec;
++		}
++		return ENOENT;
++	} else if (dip->i_format == XFS_DINODE_FMT_EXTENTS) {
++		char *blk = kalloc_data(XFS_BLOCKSIZE, Z_WAITOK | Z_ZERO);
++		uint32_t n = 0;
++		int err;
++		uint64_t nblocks = (dip->i_size + XFS_BLOCKSIZE - 1) / XFS_BLOCKSIZE;
++
++		if (blk == NULL) {
++			return ENOMEM;
++		}
++		for (uint64_t b = 0; b < nblocks; b++) {
++			xfs_fsblock_t fsb;
++			uint32_t contig;
++			uint32_t off = 0;
++
++			err = xfs_bmap_lookup(dip, b, &fsb, &contig);
++			if (err) {
++				continue;
++			}
++			err = xfs_read_meta(mp, fsb, blk, XFS_BLOCKSIZE);
++			if (err) {
++				kfree_data(blk, XFS_BLOCKSIZE);
++				return err;
++			}
++			off = sizeof(struct xfs_dir2_data_hdr);
++			while (off + sizeof(struct xfs_dir2_data_entry) <= XFS_BLOCKSIZE) {
++				struct xfs_dir2_data_entry *e =
++				    (struct xfs_dir2_data_entry *)(void *)(blk + off);
++				uint16_t nlen = OSSwapBigToHostInt16(e->de_namelen);
++				size_t rec = XFS_DIR2_DATA_ENTSIZE(nlen);
++				if (nlen == 0 || off + rec > XFS_BLOCKSIZE) {
++					break;
++				}
++				if (n == index) {
++					memcpy(name, e->de_name, nlen);
++					name[nlen] = '\0';
++					*namelenp = nlen;
++					*inop = OSSwapBigToHostInt64(e->de_ino);
++					*ftypep = e->de_ftype;
++					kfree_data(blk, XFS_BLOCKSIZE);
++					return 0;
++				}
++				n++;
++				off += rec;
++			}
++		}
++		kfree_data(blk, XFS_BLOCKSIZE);
++		return ENOENT;
++	}
++
++	return ENOENT;
++}
++
++/*
++ * Look up a single component in a directory.  Returns 0 (found), ENOENT, or an
++ * I/O error.
++ */
++int
++xfs_dir_lookupname(struct xfs_inode *dip, const char *name, size_t namelen,
++    xfs_ino_t *inop, uint8_t *ftypep)
++{
++	char buf[MAXNAMLEN + 1];
++	size_t got = 0;
++	uint32_t index = 0;
++	int err;
++
++	for (;;) {
++		err = xfs_dir_read(dip, index, inop, ftypep, buf, &got);
++		if (err) {
++			return err;
++		}
++		if (got == namelen && memcmp(buf, name, namelen) == 0) {
++			return 0;
++		}
++		index++;
++	}
++}
+diff --git a/bsd/xfs/xfs_vfsops.c b/bsd/xfs/xfs_vfsops.c
+new file mode 100644
+index 0000000..b832247
+--- /dev/null
++++ b/bsd/xfs/xfs_vfsops.c
+@@ -0,0 +1,608 @@
++/*
++ * Copyright (c) 2026 The prismxnu authors.
++ *
++ * xfs_vfsops.c - mount/unmount/statfs and inode -> vnode glue for the XNU
++ * File System.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/types.h>
++#include <sys/errno.h>
++#include <sys/malloc.h>
++#include <sys/kauth.h>
++#include <sys/uio.h>
++#include <sys/namei.h>
++#include <sys/dirent.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <sys/mount_internal.h>
++#include <sys/ubc.h>
++#include <sys/disk.h>
++
++#include <libkern/OSByteOrder.h>
++#include <libkern/libkern.h>
++#include <kern/assert.h>
++#include <kern/debug.h>
++#include <kern/locks.h>
++#include <kern/kalloc.h>
++#include <kern/zalloc.h>
++
++#include "xfs.h"
++
++static lck_grp_t *xfs_lock_grp;
++
++extern int(**xfs_vnodeop_p)(void *);
++extern int xfs_vnodeop_entries[];
++
++#define XFS_IHASHSIZE   64
++
++/* ------------------------------------------------------------------------ */
++/* Inode -> vnode                                                           */
++/* ------------------------------------------------------------------------ */
++
++static enum vtype
++xfs_mode_to_vtype(uint16_t mode)
++{
++	switch (mode & S_IFMT) {
++	case S_IFDIR:
++		return VDIR;
++	case S_IFREG:
++		return VREG;
++	case S_IFLNK:
++		return VLNK;
++	case S_IFBLK:
++		return VBLK;
++	case S_IFCHR:
++		return VCHR;
++	case S_IFIFO:
++		return VFIFO;
++	case S_IFSOCK:
++		return VSOCK;
++	default:
++		return VNON;
++	}
++}
++
++int
++xfs_inode_to_vnode(struct xfs_inode *ip, vnode_t *vpp)
++{
++	struct vnode_fsparam vnfs_param;
++	int err;
++
++	lck_mtx_lock(&ip->i_mount->x_ihashlock);
++	if (ip->i_vnode != NULL) {
++		vnode_t vp = ip->i_vnode;
++		lck_mtx_unlock(&ip->i_mount->x_ihashlock);
++		err = vnode_get(vp);
++		if (err == 0) {
++			*vpp = vp;
++		}
++		return err;
++	}
++	lck_mtx_unlock(&ip->i_mount->x_ihashlock);
++
++	bzero(&vnfs_param, sizeof(vnfs_param));
++	vnfs_param.vnfs_mp = ip->i_mount->x_mount;
++	vnfs_param.vnfs_vtype = xfs_mode_to_vtype(ip->i_mode);
++	vnfs_param.vnfs_str = "xfs";
++	vnfs_param.vnfs_dvp = NULL;
++	vnfs_param.vnfs_fsnode = ip;
++	vnfs_param.vnfs_vops = xfs_vnodeop_p;
++	vnfs_param.vnfs_markroot = (ip->i_ino == ip->i_mount->x_rootino);
++	vnfs_param.vnfs_marksystem = 0;
++	vnfs_param.vnfs_rdev = 0;
++	vnfs_param.vnfs_filesize = ip->i_size;
++	vnfs_param.vnfs_cnp = NULL;
++	vnfs_param.vnfs_flags = VNFS_CANTCACHE | VNFS_NOCACHE;
++
++	err = vnode_create(VNCREATE_FLAVOR, VCREATESIZE, &vnfs_param, &ip->i_vnode);
++	if (err) {
++		return err;
++	}
++
++	lck_mtx_lock(&ip->i_mount->x_ihashlock);
++	ip->i_refcnt++;         /* the vnode now holds a reference */
++	lck_mtx_unlock(&ip->i_mount->x_ihashlock);
++
++	*vpp = ip->i_vnode;
++	return 0;
++}
++
++/* ------------------------------------------------------------------------ */
++/* Bring-up self-test                                                       */
++/* ------------------------------------------------------------------------ */
++
++/*
++ * There is no Darwin userland in this bring-up tree, so once the root is
++ * mounted the boot ends at load_init_program()'s failed exec of /sbin/launchd.
++ * To prove the filesystem really works, walk the root directory and read a few
++ * files back -- once through the normal VFS read operation (VNOP_READ ->
++ * cluster_read -> blockmap/strategy) and once by hand (xfs_bmap_lookup +
++ * xfs_read_meta) -- and compare the two CRC32c results.
++ */
++
++static const char *
++xfs_selftest_ftname(uint8_t ftype)
++{
++	switch (ftype) {
++	case XFS_DIR3_FT_REG_FILE: return "file";
++	case XFS_DIR3_FT_DIR:      return "dir";
++	case XFS_DIR3_FT_CHRDEV:   return "chr";
++	case XFS_DIR3_FT_BLKDEV:   return "blk";
++	case XFS_DIR3_FT_FIFO:     return "fifo";
++	case XFS_DIR3_FT_SOCK:     return "sock";
++	case XFS_DIR3_FT_SYMLINK:  return "link";
++	default:                   return "?";
++	}
++}
++
++static void
++xfs_selftest_list(struct xfs_inode *dir)
++{
++	xfs_ino_t ino;
++	uint8_t ftype;
++	char name[NAME_MAX + 1];
++	size_t namelen;
++	uint32_t index;
++	int err;
++
++	for (index = 0; ; index++) {
++		err = xfs_dir_read(dir, index, &ino, &ftype, name, &namelen);
++		if (err == ENOENT) {
++			break;
++		}
++		if (err) {
++			printf("xfs: selftest: readdir stopped at %u: %d\n",
++			    index, err);
++			break;
++		}
++		printf("xfs: selftest:   [%2u] %-12s ino=%-6llu %s\n",
++		    index, name, ino, xfs_selftest_ftname(ftype));
++	}
++}
++
++static uint32_t
++xfs_selftest_rawcrc(struct xfs_mount *xmp, struct xfs_inode *ip, uint64_t *donep)
++{
++	char *blk = kalloc_data(XFS_BLOCKSIZE, Z_WAITOK | Z_ZERO);
++	uint64_t done = 0;
++	uint32_t crc = 0;
++
++	if (blk == NULL) {
++		*donep = 0;
++		return 0;
++	}
++	while (done < ip->i_size) {
++		uint64_t fblk = done >> XFS_BLOCK_SHIFT;
++		uint32_t off = (uint32_t)(done & (XFS_BLOCKSIZE - 1));
++		xfs_fsblock_t fsb;
++		uint32_t contig;
++		uint64_t n;
++		int err;
++
++		err = xfs_bmap_lookup(ip, fblk, &fsb, &contig);
++		if (err) {
++			break;
++		}
++		err = xfs_read_meta(xmp, fsb, blk, XFS_BLOCKSIZE);
++		if (err) {
++			break;
++		}
++		n = XFS_BLOCKSIZE - off;
++		if (n > ip->i_size - done) {
++			n = ip->i_size - done;
++		}
++		crc = xfs_crc32c(crc, blk + off, (size_t)n);
++		done += n;
++	}
++	kfree_data(blk, XFS_BLOCKSIZE);
++	*donep = done;
++	return crc;
++}
++
++static void
++xfs_selftest_file(struct xfs_mount *xmp, struct xfs_inode *dir, const char *name)
++{
++	struct xfs_inode *ip = NULL;
++	vnode_t vp = NULL;
++	uio_t uio = NULL;
++	char *buf = NULL;
++	xfs_ino_t ino;
++	uint8_t ftype;
++	size_t fsize = 0;
++	uint64_t vfs_done = 0, raw_done = 0;
++	uint32_t vfs_crc = 0, raw_crc = 0;
++	int err;
++
++	err = xfs_dir_lookupname(dir, name, strlen(name), &ino, &ftype);
++	if (err) {
++		printf("xfs: selftest: %s: lookup: %d\n", name, err);
++		return;
++	}
++	err = xfs_iget(xmp, ino, &ip);
++	if (err) {
++		printf("xfs: selftest: %s: iget(%llu): %d\n", name, ino, err);
++		return;
++	}
++	if ((ip->i_mode & S_IFMT) != S_IFREG || ip->i_size == 0) {
++		printf("xfs: selftest: %-12s ino=%-6llu %s (empty)\n",
++		    name, ino, xfs_selftest_ftname(ftype));
++		goto out;
++	}
++	fsize = (size_t)ip->i_size;
++
++	buf = kalloc_data(fsize + 1, Z_WAITOK | Z_ZERO);
++	if (buf == NULL) {
++		printf("xfs: selftest: %s: out of memory\n", name);
++		goto out;
++	}
++
++	/* Read it back through the normal VFS read path. */
++	err = xfs_inode_to_vnode(ip, &vp);
++	if (err) {
++		printf("xfs: selftest: %s: inode_to_vnode: %d\n", name, err);
++		goto out;
++	}
++	uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++	if (uio == NULL) {
++		printf("xfs: selftest: %s: uio_create failed\n", name);
++		goto out;
++	}
++	err = uio_addiov(uio, (user_addr_t)(uintptr_t)buf, (user_size_t)fsize);
++	if (err) {
++		printf("xfs: selftest: %s: uio_addiov: %d\n", name, err);
++		goto out;
++	}
++	err = VNOP_READ(vp, uio, 0, vfs_context_kernel());
++	if (err) {
++		printf("xfs: selftest: %s: VNOP_READ: %d\n", name, err);
++		goto out;
++	}
++	vfs_done = (uint64_t)fsize - (uint64_t)uio_resid(uio);
++	vfs_crc = xfs_crc32c(0, buf, (size_t)vfs_done);
++
++	/* ...and once by hand, straight from the extent map. */
++	raw_crc = xfs_selftest_rawcrc(xmp, ip, &raw_done);
++
++	printf("xfs: selftest: %-12s ino=%-6llu %llu bytes: VFS crc %08x/%llu "
++	    "vs raw crc %08x/%llu -> %s\n",
++	    name, ino, (uint64_t)fsize,
++	    vfs_crc, vfs_done, raw_crc, raw_done,
++	    (vfs_done == raw_done && vfs_crc == raw_crc) ? "OK" : "MISMATCH");
++
++out:
++	if (uio) {
++		uio_free(uio);
++	}
++	if (vp) {
++		vnode_put(vp);          /* reclaim drops the inode's vnode ref */
++	}
++	if (ip) {
++		xfs_iput(ip);
++	}
++	if (buf) {
++		kfree_data(buf, fsize + 1);
++	}
++}
++
++static void
++xfs_selftest_subdir(struct xfs_mount *xmp, struct xfs_inode *parent,
++    const char *dir, const char *file)
++{
++	struct xfs_inode *dip = NULL;
++	xfs_ino_t ino;
++	uint8_t ftype;
++	int err;
++
++	err = xfs_dir_lookupname(parent, dir, strlen(dir), &ino, &ftype);
++	if (err) {
++		printf("xfs: selftest: %s: lookup: %d\n", dir, err);
++		return;
++	}
++	err = xfs_iget(xmp, ino, &dip);
++	if (err) {
++		printf("xfs: selftest: %s: iget(%llu): %d\n", dir, ino, err);
++		return;
++	}
++	printf("xfs: selftest: /%s (ino %llu):\n", dir, ino);
++	xfs_selftest_list(dip);
++	xfs_selftest_file(xmp, dip, file);
++	xfs_iput(dip);
++}
++
++static void
++xfs_selftest(struct xfs_mount *xmp)
++{
++	struct xfs_inode *root = NULL;
++	int err;
++
++	printf("xfs: selftest: reading root inode %llu\n", xmp->x_rootino);
++	err = xfs_iget(xmp, xmp->x_rootino, &root);
++	if (err) {
++		printf("xfs: selftest: iget(root): %d\n", err);
++		return;
++	}
++	printf("xfs: selftest: / (ino %llu):\n", xmp->x_rootino);
++	xfs_selftest_list(root);
++	xfs_selftest_file(xmp, root, "README.xfs");
++	xfs_selftest_subdir(xmp, root, "sbin", "launchd");
++	xfs_selftest_subdir(xmp, root, "etc", "motd");
++	xfs_iput(root);
++	printf("xfs: selftest: done\n");
++}
++
++/* ------------------------------------------------------------------------ */
++/* Mount                                                                    */
++/* ------------------------------------------------------------------------ */
++
++static int
++xfs_mount(struct mount *mp, vnode_t devvp, __unused user_addr_t data,
++    vfs_context_t ctx)
++{
++	struct xfs_mount *xmp = NULL;
++	struct xfs_sb *sb = NULL;
++	struct vfsstatfs *sf;
++	uint8_t uuid_buf[16];
++	int err;
++
++	(void)ctx;
++
++	if (xfs_lock_grp == NULL) {
++		xfs_lock_grp = lck_grp_alloc_init("xfs", LCK_GRP_ATTR_NULL);
++		if (xfs_lock_grp == NULL) {
++			return ENOMEM;
++		}
++	}
++
++	if (devvp == NULL) {
++		return EINVAL;
++	}
++
++	sb = kalloc_data(XFS_BLOCKSIZE, Z_WAITOK | Z_ZERO);
++	if (sb == NULL) {
++		return ENOMEM;
++	}
++
++	xmp = kalloc_type(struct xfs_mount, Z_WAITOK | Z_ZERO);
++	if (xmp == NULL) {
++		err = ENOMEM;
++		goto fail;
++	}
++
++	xmp->x_mount = mp;
++	xmp->x_devvp = devvp;
++
++	err = xfs_read_meta(xmp, 0, sb, XFS_BLOCKSIZE);
++	if (err) {
++		printf("xfs: cannot read superblock: %d\n", err);
++		goto fail;
++	}
++	if (xfs_sb_validate(xmp, sb) != 0) {
++		err = EINVAL;
++		goto fail;
++	}
++	xfs_sb_to_mount(xmp, sb);
++
++	if (xmp->x_agblklog != XFS_AGBLKLOG) {
++		/* This build fixes the AG geometry; see xfs.h. */
++		err = EINVAL;
++		goto fail;
++	}
++
++	xmp->x_flags = XFS_MOUNT_RDONLY;
++	mp->mnt_flag |= MNT_RDONLY | MNT_LOCAL;
++
++	lck_mtx_init(&xmp->x_ihashlock, xfs_lock_grp, LCK_ATTR_NULL);
++	xmp->x_ihashmask = XFS_IHASHSIZE - 1;
++	xmp->x_ihash = kalloc_data(sizeof(struct xfs_inode *) * XFS_IHASHSIZE,
++	    Z_WAITOK | Z_ZERO);
++	if (xmp->x_ihash == NULL) {
++		err = ENOMEM;
++		goto fail;
++	}
++
++	mp->mnt_data = (void *)xmp;
++	mp->mnt_devblocksize = DEV_BSIZE;
++
++	sf = &mp->mnt_vfsstat;
++	bzero(sf, sizeof(*sf));
++	sf->f_bsize  = xmp->x_bsize;
++	sf->f_iosize = xmp->x_bsize;
++	sf->f_blocks = xmp->x_dblocks;
++	sf->f_bfree  = xmp->x_fdblocks;
++	sf->f_bavail = xmp->x_fdblocks;
++	sf->f_files  = xmp->x_icount;
++	sf->f_ffree  = xmp->x_ifree;
++	/*
++	 * Do not use VM_KERNEL_ADDRHASH() here: it hashes through g_crypto_funcs,
++	 * which the crypto bootstrap has not installed yet this early in boot
++	 * (the root filesystem is mounted before that).  A stable id derived from
++	 * the on-disk UUID is just as good for f_fsid.
++	 */
++	sf->f_fsid.val[0] = (int32_t)xfs_crc32c(0, xmp->x_uuid,
++	    sizeof(xmp->x_uuid));
++	sf->f_fsid.val[1] = vfs_typenum(mp);
++	strlcpy(sf->f_mntfromname, "xfs", sizeof(sf->f_mntfromname));
++
++	memcpy(uuid_buf, xmp->x_uuid, sizeof(uuid_buf));
++	printf("xfs: mounted \"%s\" (%llu blocks, %u AG(s), %u inodes, uuid "
++	    "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x)\n",
++	    xmp->x_label,
++	    xmp->x_dblocks, xmp->x_agcount, xmp->x_icount,
++	    uuid_buf[0], uuid_buf[1], uuid_buf[2], uuid_buf[3],
++	    uuid_buf[4], uuid_buf[5], uuid_buf[6], uuid_buf[7],
++	    uuid_buf[8], uuid_buf[9], uuid_buf[10], uuid_buf[11],
++	    uuid_buf[12], uuid_buf[13], uuid_buf[14], uuid_buf[15]);
++
++	kfree_data(sb, XFS_BLOCKSIZE);
++	xfs_selftest(xmp);
++	return 0;
++
++fail:
++	if (xmp) {
++		if (xmp->x_ihash) {
++			kfree_data(xmp->x_ihash,
++			    sizeof(struct xfs_inode *) * XFS_IHASHSIZE);
++		}
++		kfree_type(struct xfs_mount, xmp);
++	}
++	if (sb) {
++		kfree_data(sb, XFS_BLOCKSIZE);
++	}
++	return err;
++}
++
++static int
++xfs_unmount(struct mount *mp, int mntflags, vfs_context_t ctx)
++{
++	struct xfs_mount *xmp = (struct xfs_mount *)mp->mnt_data;
++	int flags = (mntflags & MNT_FORCE) ? FORCECLOSE : 0;
++	int err;
++
++	(void)ctx;
++
++	err = vflush(mp, NULL, flags);
++	if (err) {
++		return err;
++	}
++
++	if (xmp) {
++		/* Any inodes still in the hash are leaks; free them defensively. */
++		for (uint32_t b = 0; b <= xmp->x_ihashmask; b++) {
++			struct xfs_inode *ip = xmp->x_ihash[b];
++			while (ip) {
++				struct xfs_inode *next = ip->i_hashnext;
++				xfs_iput(ip);
++				ip = next;
++			}
++		}
++		if (xmp->x_ihash) {
++			kfree_data(xmp->x_ihash,
++			    sizeof(struct xfs_inode *) * XFS_IHASHSIZE);
++		}
++		lck_mtx_destroy(&xmp->x_ihashlock, xfs_lock_grp);
++		kfree_type(struct xfs_mount, xmp);
++	}
++	mp->mnt_data = NULL;
++	mp->mnt_flag &= ~MNT_LOCAL;
++
++	return 0;
++}
++
++static int
++xfs_root(struct mount *mp, struct vnode **vpp, vfs_context_t ctx)
++{
++	struct xfs_mount *xmp = (struct xfs_mount *)mp->mnt_data;
++	struct xfs_inode *ip;
++	int err;
++
++	(void)ctx;
++
++	err = xfs_iget(xmp, xmp->x_rootino, &ip);
++	if (err) {
++		return err;
++	}
++	err = xfs_inode_to_vnode(ip, vpp);
++	xfs_iput(ip);
++	return err;
++}
++
++static int
++xfs_sync(__unused struct mount *mp, __unused int waitfor,
++    __unused vfs_context_t ctx)
++{
++	return 0;       /* read-only */
++}
++
++static int
++xfs_init(__unused struct vfsconf *vfsc)
++{
++	return 0;
++}
++
++static int
++xfs_vget(struct mount *mp, ino64_t ino, struct vnode **vpp, vfs_context_t ctx)
++{
++	struct xfs_mount *xmp = (struct xfs_mount *)mp->mnt_data;
++	struct xfs_inode *ip;
++	int err;
++
++	(void)ctx;
++
++	err = xfs_iget(xmp, (xfs_ino_t)ino, &ip);
++	if (err) {
++		return err;
++	}
++	err = xfs_inode_to_vnode(ip, vpp);
++	xfs_iput(ip);
++	return err;
++}
++
++static int
++xfs_vfs_getattr(struct mount *mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
++{
++	struct xfs_mount *xmp = (struct xfs_mount *)mp->mnt_data;
++
++	VFSATTR_RETURN(fsap, f_objcount, xmp->x_icount);
++	VFSATTR_RETURN(fsap, f_maxobjcount, xmp->x_icount);
++	VFSATTR_RETURN(fsap, f_bsize, xmp->x_bsize);
++	VFSATTR_RETURN(fsap, f_iosize, xmp->x_bsize);
++	VFSATTR_RETURN(fsap, f_blocks, xmp->x_dblocks);
++	VFSATTR_RETURN(fsap, f_bfree, xmp->x_fdblocks);
++	VFSATTR_RETURN(fsap, f_bavail, xmp->x_fdblocks);
++	VFSATTR_RETURN(fsap, f_bused, xmp->x_dblocks - xmp->x_fdblocks);
++	VFSATTR_RETURN(fsap, f_files, xmp->x_icount);
++	VFSATTR_RETURN(fsap, f_ffree, xmp->x_ifree);
++	VFSATTR_RETURN(fsap, f_fssubtype, 0);
++
++	if (VFSATTR_IS_ACTIVE(fsap, f_capabilities)) {
++		fsap->f_capabilities.capabilities[VOL_CAPABILITIES_FORMAT] =
++		    VOL_CAP_FMT_SYMBOLICLINKS |
++		    VOL_CAP_FMT_HARDLINKS |
++		    VOL_CAP_FMT_NO_ROOT_TIMES;
++		fsap->f_capabilities.valid[VOL_CAPABILITIES_FORMAT] =
++		    VOL_CAP_FMT_SYMBOLICLINKS |
++		    VOL_CAP_FMT_HARDLINKS |
++		    VOL_CAP_FMT_NO_ROOT_TIMES;
++		fsap->f_capabilities.capabilities[VOL_CAPABILITIES_INTERFACES] =
++		    VOL_CAP_INT_READDIRATTR;
++		fsap->f_capabilities.valid[VOL_CAPABILITIES_INTERFACES] =
++		    VOL_CAP_INT_READDIRATTR;
++		VFSATTR_SET_SUPPORTED(fsap, f_capabilities);
++	}
++	if (VFSATTR_IS_ACTIVE(fsap, f_vol_name)) {
++		strlcpy(fsap->f_vol_name, xmp->x_label, MAXPATHLEN);
++		VFSATTR_SET_SUPPORTED(fsap, f_vol_name);
++	}
++	return 0;
++}
++
++static int
++xfs_vptofh(__unused struct vnode *vp, int *fhlen, unsigned char *fhp,
++    __unused vfs_context_t ctx)
++{
++	*fhlen = 0;
++	(void)fhp;
++	return ENOENT;          /* no file handles */
++}
++
++static int
++xfs_fhtovp(__unused struct mount *mp, __unused int fhlen,
++    __unused unsigned char *fhp, __unused struct vnode **vpp,
++    __unused vfs_context_t ctx)
++{
++	return ENOENT;
++}
++
++struct vfsops xfs_vfsops = {
++	.vfs_mount   = xfs_mount,
++	.vfs_unmount = xfs_unmount,
++	.vfs_root    = xfs_root,
++	.vfs_getattr = xfs_vfs_getattr,
++	.vfs_sync    = xfs_sync,
++	.vfs_vget    = xfs_vget,
++	.vfs_fhtovp  = xfs_fhtovp,
++	.vfs_vptofh  = xfs_vptofh,
++	.vfs_init    = xfs_init,
++};
+diff --git a/bsd/xfs/xfs_vnops.c b/bsd/xfs/xfs_vnops.c
+new file mode 100644
+index 0000000..67275d8
+--- /dev/null
++++ b/bsd/xfs/xfs_vnops.c
+@@ -0,0 +1,450 @@
++/*
++ * Copyright (c) 2026 The prismxnu authors.
++ *
++ * xfs_vnops.c - vnode operations for the XNU File System.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/types.h>
++#include <sys/errno.h>
++#include <sys/malloc.h>
++#include <sys/kauth.h>
++#include <sys/uio.h>
++#include <sys/uio_internal.h>
++#include <sys/namei.h>
++#include <sys/dirent.h>
++#include <sys/unistd.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <sys/mount_internal.h>
++#include <sys/ubc.h>
++#include <sys/ubc_internal.h>
++
++#include <vfs/vfs_support.h>
++#include <libkern/libkern.h>
++#include <kern/assert.h>
++#include <kern/debug.h>
++
++#include "xfs.h"
++
++#define VOPFUNC int (*)(void *)
++
++#define XFS_DIRSIZ(namlen) \
++	((sizeof(struct dirent) - (MAXNAMLEN + 1)) + (((namlen) + 1 + 3) & ~3))
++
++static uint8_t
++xfs_ftype_to_dt(uint8_t ftype)
++{
++	switch (ftype) {
++	case XFS_DIR3_FT_REG_FILE: return DT_REG;
++	case XFS_DIR3_FT_DIR:      return DT_DIR;
++	case XFS_DIR3_FT_CHRDEV:   return DT_CHR;
++	case XFS_DIR3_FT_BLKDEV:   return DT_BLK;
++	case XFS_DIR3_FT_FIFO:     return DT_FIFO;
++	case XFS_DIR3_FT_SOCK:     return DT_SOCK;
++	case XFS_DIR3_FT_SYMLINK:  return DT_LNK;
++	default:                   return DT_UNKNOWN;
++	}
++}
++
++/* ------------------------------------------------------------------------ */
++/* lookup                                                                   */
++/* ------------------------------------------------------------------------ */
++
++int
++xfs_lookup(struct vnop_lookup_args *ap)
++{
++	struct vnode *dvp = ap->a_dvp;
++	struct vnode **vpp = ap->a_vpp;
++	struct componentname *cnp = ap->a_cnp;
++	struct xfs_inode *dip = (struct xfs_inode *)vnode_fsnode(dvp);
++	struct xfs_inode *ip;
++	xfs_ino_t ino;
++	uint8_t ftype;
++	char namebuf[NAME_MAX + 1];
++	size_t namelen;
++	int err;
++
++	*vpp = NULL;
++
++	if (dip == NULL || (dip->i_mode & S_IFMT) != S_IFDIR) {
++		return ENOTDIR;
++	}
++	if (cnp->cn_namelen > NAME_MAX) {
++		return ENAMETOOLONG;
++	}
++
++	if (cnp->cn_nameiop != LOOKUP) {
++		return EROFS;           /* read-only filesystem */
++	}
++
++	namelen = cnp->cn_namelen;
++	memcpy(namebuf, cnp->cn_nameptr, namelen);
++	namebuf[namelen] = '\0';
++
++	err = xfs_dir_lookupname(dip, namebuf, namelen, &ino, &ftype);
++	if (err) {
++		return err;
++	}
++
++	err = xfs_iget(dip->i_mount, ino, &ip);
++	if (err) {
++		return err;
++	}
++	err = xfs_inode_to_vnode(ip, vpp);
++	xfs_iput(ip);
++	if (err == 0 && cnp->cn_flags & MAKEENTRY) {
++		cache_enter(dvp, *vpp, cnp);
++	}
++	return err;
++}
++
++/* ------------------------------------------------------------------------ */
++/* getattr                                                                  */
++/* ------------------------------------------------------------------------ */
++
++int
++xfs_getattr(struct vnop_getattr_args *ap)
++{
++	struct vnode *vp = ap->a_vp;
++	struct xfs_inode *ip = (struct xfs_inode *)vnode_fsnode(vp);
++	struct vnode_attr *vap = ap->a_vap;
++
++	VATTR_RETURN(vap, va_type, vp->v_type);
++	VATTR_RETURN(vap, va_mode, ip->i_mode);
++	VATTR_RETURN(vap, va_nlink, ip->i_nlink ? ip->i_nlink : 1);
++	VATTR_RETURN(vap, va_uid, ip->i_uid);
++	VATTR_RETURN(vap, va_gid, ip->i_gid);
++	VATTR_RETURN(vap, va_fileid, ip->i_ino);
++	VATTR_RETURN(vap, va_data_size, ip->i_size);
++	VATTR_RETURN(vap, va_total_size, ip->i_size);
++	VATTR_RETURN(vap, va_data_alloc,
++	    (uint64_t)ip->i_nextents * XFS_BLOCKSIZE);
++	VATTR_RETURN(vap, va_total_alloc,
++	    (uint64_t)ip->i_nextents * XFS_BLOCKSIZE);
++	VATTR_RETURN(vap, va_iosize, vp->v_mount->mnt_vfsstat.f_iosize);
++
++	vap->va_access_time.tv_sec = ip->i_mtime;
++	vap->va_access_time.tv_nsec = 0;
++	VATTR_SET_SUPPORTED(vap, va_access_time);
++	vap->va_modify_time.tv_sec = ip->i_mtime;
++	vap->va_modify_time.tv_nsec = 0;
++	VATTR_SET_SUPPORTED(vap, va_modify_time);
++	vap->va_change_time.tv_sec = ip->i_atime;
++	vap->va_change_time.tv_nsec = 0;
++	VATTR_SET_SUPPORTED(vap, va_change_time);
++	vap->va_create_time.tv_sec = ip->i_atime;
++	vap->va_create_time.tv_nsec = 0;
++	VATTR_SET_SUPPORTED(vap, va_create_time);
++
++	return 0;
++}
++
++/* ------------------------------------------------------------------------ */
++/* read / readlink                                                          */
++/* ------------------------------------------------------------------------ */
++
++int
++xfs_read(struct vnop_read_args *ap)
++{
++	struct vnode *vp = ap->a_vp;
++	struct xfs_inode *ip = (struct xfs_inode *)vnode_fsnode(vp);
++
++	if (vp->v_type != VREG) {
++		return EISDIR;
++	}
++	return cluster_read(vp, ap->a_uio, ip->i_size, ap->a_ioflag);
++}
++
++int
++xfs_readlink(struct vnop_readlink_args *ap)
++{
++	struct vnode *vp = ap->a_vp;
++	struct xfs_inode *ip = (struct xfs_inode *)vnode_fsnode(vp);
++
++	if (vp->v_type != VLNK) {
++		return EINVAL;
++	}
++	if (ip->i_format != XFS_DINODE_FMT_LOCAL || ip->i_data == NULL) {
++		return EINVAL;
++	}
++	return uiomove((caddr_t)ip->i_data, (int)ip->i_datalen, ap->a_uio);
++}
++
++/* ------------------------------------------------------------------------ */
++/* readdir                                                                  */
++/* ------------------------------------------------------------------------ */
++
++int
++xfs_readdir(struct vnop_readdir_args *ap)
++{
++	struct vnode *vp = ap->a_vp;
++	struct uio *uio = ap->a_uio;
++	struct xfs_inode *ip = (struct xfs_inode *)vnode_fsnode(vp);
++	struct dirent dirent;
++	off_t pos, startpos;
++	uint32_t index;
++	int err = 0;
++	int numdirent = 0;
++
++	if (ap->a_flags & (VNODE_READDIR_EXTENDED | VNODE_READDIR_REQSEEKOFF)) {
++		return EINVAL;
++	}
++	if ((ip->i_mode & S_IFMT) != S_IFDIR) {
++		return ENOTDIR;
++	}
++
++	uio->uio_offset = ap->a_uio->uio_offset;
++
++	startpos = uio->uio_offset;
++	/* Snapshot the byte offset into an entry ordinal in this pass. */
++	pos = 0;
++	index = 0;
++
++	while (uio_resid(uio) > 0) {
++		xfs_ino_t ino;
++		uint8_t ftype;
++		char name[NAME_MAX + 1];
++		size_t namelen = 0;
++		int reclen;
++
++		err = xfs_dir_read(ip, index, &ino, &ftype, name, &namelen);
++		if (err) {
++			if (err == ENOENT) {
++				err = 0;
++			}
++			break;
++		}
++
++		bzero(&dirent, sizeof(dirent));
++		dirent.d_ino = (ino64_t)ino;
++		dirent.d_fileno = ino;
++		dirent.d_namlen = (uint8_t)namelen;
++		dirent.d_type = xfs_ftype_to_dt(ftype);
++		dirent.d_reclen = XFS_DIRSIZ(dirent.d_namlen);
++
++		reclen = dirent.d_reclen;
++
++		if (pos >= startpos) {
++			if (uio_resid(uio) < reclen) {
++				break;
++			}
++			strlcpy(dirent.d_name, name, sizeof(dirent.d_name));
++			err = uiomove((caddr_t)&dirent, reclen, uio);
++			if (err) {
++				break;
++			}
++			numdirent++;
++		}
++		pos += reclen;
++		index++;
++	}
++
++	uio->uio_offset = pos;
++	if (ap->a_eofflag) {
++		*ap->a_eofflag = 0;
++	}
++	if (ap->a_numdirent) {
++		*ap->a_numdirent = numdirent;
++	}
++	return err;
++}
++
++/* ------------------------------------------------------------------------ */
++/* data path                                                                */
++/* ------------------------------------------------------------------------ */
++
++int
++xfs_blockmap(struct vnop_blockmap_args *ap)
++{
++	struct vnode *vp = ap->a_vp;
++	struct xfs_inode *ip = (struct xfs_inode *)vnode_fsnode(vp);
++	struct xfs_mount *mp = ip->i_mount;
++	uint32_t devblksize = vp->v_mount->mnt_devblocksize;
++	xfs_fileoff_t fblk;
++	uint32_t blkoff;
++	xfs_fsblock_t fsb;
++	uint32_t contig;
++	uint64_t run;
++	int err;
++
++	if (vp->v_type != VREG) {
++		return ENOTSUP;
++	}
++	if (ap->a_foffset >= ip->i_size) {
++		return E2BIG;
++	}
++
++	fblk = ap->a_foffset >> XFS_BLOCK_SHIFT;
++	blkoff = (uint32_t)(ap->a_foffset & (XFS_BLOCKSIZE - 1));
++
++	err = xfs_bmap_lookup(ip, fblk, &fsb, &contig);
++	if (err) {
++		return err;         /* hole: not used by images we build */
++	}
++
++	if (ap->a_bpn) {
++		*ap->a_bpn = (daddr64_t)(fsb * (XFS_BLOCKSIZE / devblksize)) +
++		    (blkoff / devblksize);
++	}
++	if (ap->a_run) {
++		run = (uint64_t)contig * XFS_BLOCKSIZE - blkoff;
++		if (run > ap->a_size) {
++			run = ap->a_size;
++		}
++		*ap->a_run = (size_t)run;
++	}
++	if (ap->a_poff) {
++		*(int *)ap->a_poff = 0;
++	}
++
++	(void)mp;
++	return 0;
++}
++
++int
++xfs_strategy(struct vnop_strategy_args *ap)
++{
++	struct vnode *dvp;
++	int err;
++
++	dvp = vfs_devvp(buf_vnode(ap->a_bp)->v_mount);
++	if (dvp == NULL) {
++		return EIO;
++	}
++	err = buf_strategy(dvp, ap);
++	vnode_put(dvp);
++	return err;
++}
++
++int
++xfs_pagein(struct vnop_pagein_args *ap)
++{
++	struct vnode *vp = ap->a_vp;
++	struct xfs_inode *ip = (struct xfs_inode *)vnode_fsnode(vp);
++
++	return cluster_pagein(vp, ap->a_pl, ap->a_pl_offset, ap->a_f_offset,
++	    ap->a_size, (off_t)ip->i_size, ap->a_flags);
++}
++
++/* ------------------------------------------------------------------------ */
++/* lifecycle / perms                                                        */
++/* ------------------------------------------------------------------------ */
++
++int
++xfs_open(__unused struct vnop_open_args *ap)
++{
++	return 0;
++}
++
++int
++xfs_close(__unused struct vnop_close_args *ap)
++{
++	return 0;
++}
++
++int
++xfs_access(__unused struct vnop_access_args *ap)
++{
++	return 0;
++}
++
++int
++xfs_inactive(__unused struct vnop_inactive_args *ap)
++{
++	return 0;
++}
++
++int
++xfs_reclaim(struct vnop_reclaim_args *ap)
++{
++	struct vnode *vp = ap->a_vp;
++	struct xfs_inode *ip = (struct xfs_inode *)vnode_fsnode(vp);
++
++	if (ip) {
++		vnode_clearfsnode(vp);
++		ip->i_vnode = NULL;
++		xfs_iput(ip);
++	}
++	return 0;
++}
++
++int
++xfs_pathconf(struct vnop_pathconf_args *ap)
++{
++	switch (ap->a_name) {
++	case _PC_LINK_MAX:
++		*ap->a_retval = 32767;
++		return 0;
++	case _PC_NAME_MAX:
++		*ap->a_retval = NAME_MAX;
++		return 0;
++	case _PC_PATH_MAX:
++		*ap->a_retval = PATH_MAX;
++		return 0;
++	case _PC_CHOWN_RESTRICTED:
++		*ap->a_retval = 1;
++		return 0;
++	case _PC_NO_TRUNC:
++		*ap->a_retval = 1;
++		return 0;
++	case _PC_CASE_SENSITIVE:
++		*ap->a_retval = 1;
++		return 0;
++	case _PC_CASE_PRESERVING:
++		*ap->a_retval = 1;
++		return 0;
++	default:
++		return EINVAL;
++	}
++}
++
++/* ------------------------------------------------------------------------ */
++/* operation vector                                                         */
++/* ------------------------------------------------------------------------ */
++
++int (**xfs_vnodeop_p)(void *);
++const struct vnodeopv_entry_desc xfs_vnodeop_entries[] = {
++	{ .opve_op = &vnop_default_desc, .opve_impl = (VOPFUNC) vn_default_error },
++	{ .opve_op = &vnop_lookup_desc, .opve_impl = (VOPFUNC) xfs_lookup },
++	{ .opve_op = &vnop_create_desc, .opve_impl = (VOPFUNC) err_create },
++	{ .opve_op = &vnop_open_desc, .opve_impl = (VOPFUNC) xfs_open },
++	{ .opve_op = &vnop_mknod_desc, .opve_impl = (VOPFUNC) err_mknod },
++	{ .opve_op = &vnop_close_desc, .opve_impl = (VOPFUNC) xfs_close },
++	{ .opve_op = &vnop_access_desc, .opve_impl = (VOPFUNC) xfs_access },
++	{ .opve_op = &vnop_getattr_desc, .opve_impl = (VOPFUNC) xfs_getattr },
++	{ .opve_op = &vnop_setattr_desc, .opve_impl = (VOPFUNC) err_setattr },
++	{ .opve_op = &vnop_read_desc, .opve_impl = (VOPFUNC) xfs_read },
++	{ .opve_op = &vnop_write_desc, .opve_impl = (VOPFUNC) err_write },
++	{ .opve_op = &vnop_ioctl_desc, .opve_impl = (VOPFUNC) err_ioctl },
++	{ .opve_op = &vnop_select_desc, .opve_impl = (VOPFUNC) err_select },
++	{ .opve_op = &vnop_mmap_desc, .opve_impl = (VOPFUNC) err_mmap },
++	{ .opve_op = &vnop_fsync_desc, .opve_impl = (VOPFUNC) nop_fsync },
++	{ .opve_op = &vnop_remove_desc, .opve_impl = (VOPFUNC) err_remove },
++	{ .opve_op = &vnop_link_desc, .opve_impl = (VOPFUNC) err_link },
++	{ .opve_op = &vnop_rename_desc, .opve_impl = (VOPFUNC) err_rename },
++	{ .opve_op = &vnop_mkdir_desc, .opve_impl = (VOPFUNC) err_mkdir },
++	{ .opve_op = &vnop_rmdir_desc, .opve_impl = (VOPFUNC) err_rmdir },
++	{ .opve_op = &vnop_symlink_desc, .opve_impl = (VOPFUNC) err_symlink },
++	{ .opve_op = &vnop_readdir_desc, .opve_impl = (VOPFUNC) xfs_readdir },
++	{ .opve_op = &vnop_readlink_desc, .opve_impl = (VOPFUNC) xfs_readlink },
++	{ .opve_op = &vnop_inactive_desc, .opve_impl = (VOPFUNC) xfs_inactive },
++	{ .opve_op = &vnop_reclaim_desc, .opve_impl = (VOPFUNC) xfs_reclaim },
++	{ .opve_op = &vnop_strategy_desc, .opve_impl = (VOPFUNC) xfs_strategy },
++	{ .opve_op = &vnop_pathconf_desc, .opve_impl = (VOPFUNC) xfs_pathconf },
++	{ .opve_op = &vnop_advlock_desc, .opve_impl = (VOPFUNC) err_advlock },
++	{ .opve_op = &vnop_bwrite_desc, .opve_impl = (VOPFUNC) err_bwrite },
++	{ .opve_op = &vnop_pagein_desc, .opve_impl = (VOPFUNC) xfs_pagein },
++	{ .opve_op = &vnop_pageout_desc, .opve_impl = (VOPFUNC) err_pageout },
++	{ .opve_op = &vnop_copyfile_desc, .opve_impl = (VOPFUNC) err_copyfile },
++	{ .opve_op = &vnop_blktooff_desc, .opve_impl = (VOPFUNC) err_blktooff },
++	{ .opve_op = &vnop_offtoblk_desc, .opve_impl = (VOPFUNC) err_offtoblk },
++	{ .opve_op = &vnop_blockmap_desc, .opve_impl = (VOPFUNC) xfs_blockmap },
++	{ .opve_op = (struct vnodeop_desc *) NULL, .opve_impl = (VOPFUNC) NULL }
++};
++
++const struct vnodeopv_desc xfs_vnodeop_opv_desc = {
++	.opv_desc_vector_p = &xfs_vnodeop_p,
++	.opv_desc_ops = xfs_vnodeop_entries
++};
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index c6450b4..f85d40b 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -5016,7 +5016,17 @@ IOService::publishHiddenMedia(IOService * parent)
+ 	bool                wasHiding;
+ 
+ 	iomediaClass = OSMetaClass::getMetaClassWithName(gIOMediaKey);
+-	assert(iomediaClass);
++	/*
++	 * IOMedia lives in IOStorageFamily.kext, which our bring-up kernel
++	 * collection does not carry.  With no IOMedia instances there is nothing
++	 * to unhide, so just make sure media are not left hidden.
++	 */
++	if (iomediaClass == NULL) {
++		LOCKWRITENOTIFY();
++		gIOServiceHideIOMedia = false;
++		UNLOCKNOTIFY();
++		return;
++	}
+ 
+ 	LOCKWRITENOTIFY();
+ 	wasHiding = gIOServiceHideIOMedia;
+@@ -5069,13 +5079,21 @@ IOService::setRootMedia(IOService * root)
+ 	bool unhide;
+ 
+ 	ioblockstoragedriverClass = OSMetaClass::getMetaClassWithName(gIOBlockStorageDriverKey);
+-	assert(ioblockstoragedriverClass);
+-
+-	while (root) {
+-		if (root->metaCast(ioblockstoragedriverClass)) {
+-			break;
++	/*
++	 * IOBlockStorageDriver lives in IOStorageFamily.kext on macOS.  A kernel
++	 * booted without that kext (our bring-up kernel collection) has no such
++	 * metaclass, and there is no IOMedia-based root to record either: treat
++	 * the root media parent as unknown instead of asserting.
++	 */
++	if (ioblockstoragedriverClass == NULL) {
++		root = NULL;
++	} else {
++		while (root) {
++			if (root->metaCast(ioblockstoragedriverClass)) {
++				break;
++			}
++			root = root->getProvider();
+ 		}
+-		root = root->getProvider();
+ 	}
+ 
+ 	LOCKWRITENOTIFY();
+diff --git a/libkern/crypto/corecrypto_sha2.c b/libkern/crypto/corecrypto_sha2.c
+index 7392f0c..94fc741 100644
+--- a/libkern/crypto/corecrypto_sha2.c
++++ b/libkern/crypto/corecrypto_sha2.c
+@@ -34,10 +34,402 @@
+ 
+ #if defined(CRYPTO_SHA2)
+ 
++/*
++ * Self-contained SHA-2 fallback.
++ *
++ * The real digest implementations normally live in the closed-source
++ * com.apple.kec.corecrypto kext, which installs g_crypto_funcs through
++ * register_crypto_functions().  This port boots a single-entry kernel
++ * collection with no such kext, so g_crypto_funcs stays NULL -- yet SHA-2 is
++ * needed very early, before any kext could have loaded: VM_KERNEL_ADDRHASH()
++ * hashes a kernel address with SHA-256 while devfs mounts its root device,
++ * right after the root filesystem comes up.
++ *
++ * Rather than fault on the NULL function table, fall back to a compact
++ * SHA-256/384/512.  The BSD entry points keep their signatures; only the
++ * opaque digest context's contents change, and the fallback state fits inside
++ * the context SHA*_CTX already reserves.
++ */
++
++typedef struct {
++	uint32_t h[8];
++	uint64_t nbits;                 /* total message length in bits */
++	uint32_t num;                   /* bytes buffered in buf */
++	uint8_t  buf[CCSHA256_BLOCK_SIZE];
++} xnu_sha256_fb_state;
++
++typedef struct {
++	uint64_t h[8];
++	uint64_t nbits;                 /* total message length in bits */
++	uint32_t num;                   /* bytes buffered in buf */
++	uint8_t  buf[CCSHA512_BLOCK_SIZE];
++} xnu_sha512_fb_state;
++
++_Static_assert(sizeof(xnu_sha256_fb_state) <=
++    cc_ctx_sizeof(struct ccdigest_ctx,
++    ccdigest_ctx_size(CCSHA256_STATE_SIZE, CCSHA256_BLOCK_SIZE)),
++    "sha256 fallback state does not fit SHA256_CTX");
++_Static_assert(sizeof(xnu_sha512_fb_state) <=
++    cc_ctx_sizeof(struct ccdigest_ctx,
++    ccdigest_ctx_size(CCSHA512_STATE_SIZE, CCSHA512_BLOCK_SIZE)),
++    "sha512 fallback state does not fit SHA512_CTX");
++
++static inline uint32_t
++xnu_sha256_ror(uint32_t x, unsigned n)
++{
++	return (x >> n) | (x << (32 - n));
++}
++
++static inline uint64_t
++xnu_sha512_ror(uint64_t x, unsigned n)
++{
++	return (x >> n) | (x << (64 - n));
++}
++
++static const uint32_t xnu_sha256_iv[8] = {
++	0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
++	0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U,
++};
++
++static const uint32_t xnu_sha256_k[64] = {
++	0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
++	0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
++	0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U,
++	0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
++	0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU,
++	0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
++	0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U,
++	0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
++	0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U,
++	0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
++	0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U,
++	0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
++	0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U,
++	0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
++	0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U,
++	0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U,
++};
++
++static const uint64_t xnu_sha384_iv[8] = {
++	0xcbbb9d5dc1059ed8ULL, 0x629a292a367cd507ULL,
++	0x9159015a3070dd17ULL, 0x152fecd8f70e5939ULL,
++	0x67332667ffc00b31ULL, 0x8eb44a8768581511ULL,
++	0xdb0c2e0d64f98fa7ULL, 0x47b5481dbefa4fa4ULL,
++};
++
++static const uint64_t xnu_sha512_iv[8] = {
++	0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL,
++	0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
++	0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL,
++	0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL,
++};
++
++static const uint64_t xnu_sha512_k[80] = {
++	0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL,
++	0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
++	0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL,
++	0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
++	0xd807aa98a3030242ULL, 0x12835b0145706fbeULL,
++	0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL,
++	0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL,
++	0x9bdc06a725c71235ULL, 0xc19bf174cf692694ULL,
++	0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL,
++	0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
++	0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL,
++	0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL,
++	0x983e5152ee66dfabULL, 0xa831c66d2db43210ULL,
++	0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL,
++	0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL,
++	0x06ca6351e003826fULL, 0x142929670a0e6e70ULL,
++	0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL,
++	0x4d2c6dfc5ac42aedULL, 0x53380d139d95b3dfULL,
++	0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL,
++	0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
++	0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL,
++	0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL,
++	0xd192e819d6ef5218ULL, 0xd69906245565a910ULL,
++	0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL,
++	0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL,
++	0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL,
++	0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL,
++	0x5b9cca4f7763e373ULL, 0x682e6ff3d6b2b8a3ULL,
++	0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL,
++	0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
++	0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL,
++	0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL,
++	0xca273eceea26619cULL, 0xd186b8c721c0c207ULL,
++	0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL,
++	0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL,
++	0x113f9804bef90daeULL, 0x1b710b35131c471bULL,
++	0x28db77f523047d84ULL, 0x32caab7b40c72493ULL,
++	0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL,
++	0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL,
++	0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL,
++};
++
++static void
++xnu_sha256_transform(uint32_t state[8], const uint8_t *data, size_t nblocks)
++{
++	while (nblocks-- > 0) {
++		uint32_t w[64];
++		uint32_t a, b, c, d, e, f, g, h;
++		unsigned i;
++
++		for (i = 0; i < 16; i++) {
++			w[i] = ((uint32_t)data[i * 4] << 24) |
++			    ((uint32_t)data[i * 4 + 1] << 16) |
++			    ((uint32_t)data[i * 4 + 2] << 8) |
++			    (uint32_t)data[i * 4 + 3];
++		}
++		for (i = 16; i < 64; i++) {
++			uint32_t s0 = xnu_sha256_ror(w[i - 15], 7) ^
++			    xnu_sha256_ror(w[i - 15], 18) ^ (w[i - 15] >> 3);
++			uint32_t s1 = xnu_sha256_ror(w[i - 2], 17) ^
++			    xnu_sha256_ror(w[i - 2], 19) ^ (w[i - 2] >> 10);
++			w[i] = w[i - 16] + s0 + w[i - 7] + s1;
++		}
++
++		a = state[0]; b = state[1]; c = state[2]; d = state[3];
++		e = state[4]; f = state[5]; g = state[6]; h = state[7];
++
++		for (i = 0; i < 64; i++) {
++			uint32_t S1 = xnu_sha256_ror(e, 6) ^
++			    xnu_sha256_ror(e, 11) ^ xnu_sha256_ror(e, 25);
++			uint32_t ch = (e & f) ^ (~e & g);
++			uint32_t t1 = h + S1 + ch + xnu_sha256_k[i] + w[i];
++			uint32_t S0 = xnu_sha256_ror(a, 2) ^
++			    xnu_sha256_ror(a, 13) ^ xnu_sha256_ror(a, 22);
++			uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
++			uint32_t t2 = S0 + maj;
++
++			h = g; g = f; f = e; e = d + t1;
++			d = c; c = b; b = a; a = t1 + t2;
++		}
++
++		state[0] += a; state[1] += b; state[2] += c; state[3] += d;
++		state[4] += e; state[5] += f; state[6] += g; state[7] += h;
++
++		data += CCSHA256_BLOCK_SIZE;
++	}
++}
++
++static void
++xnu_sha512_transform(uint64_t state[8], const uint8_t *data, size_t nblocks)
++{
++	while (nblocks-- > 0) {
++		uint64_t w[80];
++		uint64_t a, b, c, d, e, f, g, h;
++		unsigned i;
++
++		for (i = 0; i < 16; i++) {
++			w[i] = ((uint64_t)data[i * 8] << 56) |
++			    ((uint64_t)data[i * 8 + 1] << 48) |
++			    ((uint64_t)data[i * 8 + 2] << 40) |
++			    ((uint64_t)data[i * 8 + 3] << 32) |
++			    ((uint64_t)data[i * 8 + 4] << 24) |
++			    ((uint64_t)data[i * 8 + 5] << 16) |
++			    ((uint64_t)data[i * 8 + 6] << 8) |
++			    (uint64_t)data[i * 8 + 7];
++		}
++		for (i = 16; i < 80; i++) {
++			uint64_t s0 = xnu_sha512_ror(w[i - 15], 1) ^
++			    xnu_sha512_ror(w[i - 15], 8) ^ (w[i - 15] >> 7);
++			uint64_t s1 = xnu_sha512_ror(w[i - 2], 19) ^
++			    xnu_sha512_ror(w[i - 2], 61) ^ (w[i - 2] >> 6);
++			w[i] = w[i - 16] + s0 + w[i - 7] + s1;
++		}
++
++		a = state[0]; b = state[1]; c = state[2]; d = state[3];
++		e = state[4]; f = state[5]; g = state[6]; h = state[7];
++
++		for (i = 0; i < 80; i++) {
++			uint64_t S1 = xnu_sha512_ror(e, 14) ^
++			    xnu_sha512_ror(e, 18) ^ xnu_sha512_ror(e, 41);
++			uint64_t ch = (e & f) ^ (~e & g);
++			uint64_t t1 = h + S1 + ch + xnu_sha512_k[i] + w[i];
++			uint64_t S0 = xnu_sha512_ror(a, 28) ^
++			    xnu_sha512_ror(a, 34) ^ xnu_sha512_ror(a, 39);
++			uint64_t maj = (a & b) ^ (a & c) ^ (b & c);
++			uint64_t t2 = S0 + maj;
++
++			h = g; g = f; f = e; e = d + t1;
++			d = c; c = b; b = a; a = t1 + t2;
++		}
++
++		state[0] += a; state[1] += b; state[2] += c; state[3] += d;
++		state[4] += e; state[5] += f; state[6] += g; state[7] += h;
++
++		data += CCSHA512_BLOCK_SIZE;
++	}
++}
++
++static void
++xnu_sha256_fb_init(xnu_sha256_fb_state *s)
++{
++	memcpy(s->h, xnu_sha256_iv, sizeof(s->h));
++	s->nbits = 0;
++	s->num = 0;
++}
++
++static void
++xnu_sha256_fb_update(xnu_sha256_fb_state *s, const void *data, size_t len)
++{
++	const uint8_t *p = (const uint8_t *)data;
++
++	s->nbits += (uint64_t)len << 3;
++
++	if (s->num != 0) {
++		size_t need = CCSHA256_BLOCK_SIZE - s->num;
++		if (len < need) {
++			memcpy(s->buf + s->num, p, len);
++			s->num += (uint32_t)len;
++			return;
++		}
++		memcpy(s->buf + s->num, p, need);
++		xnu_sha256_transform(s->h, s->buf, 1);
++		s->num = 0;
++		p += need;
++		len -= need;
++	}
++
++	if (len >= CCSHA256_BLOCK_SIZE) {
++		size_t nblocks = len / CCSHA256_BLOCK_SIZE;
++		xnu_sha256_transform(s->h, p, nblocks);
++		p += nblocks * CCSHA256_BLOCK_SIZE;
++		len -= nblocks * CCSHA256_BLOCK_SIZE;
++	}
++
++	if (len != 0) {
++		memcpy(s->buf, p, len);
++		s->num = (uint32_t)len;
++	}
++}
++
++static void
++xnu_sha256_fb_final(uint8_t *digest, xnu_sha256_fb_state *s)
++{
++	uint64_t nbits = s->nbits;
++	uint32_t num = s->num;
++	unsigned i;
++
++	s->buf[num++] = 0x80;
++	if (num > 56) {
++		while (num < CCSHA256_BLOCK_SIZE) {
++			s->buf[num++] = 0;
++		}
++		xnu_sha256_transform(s->h, s->buf, 1);
++		num = 0;
++	}
++	while (num < 56) {
++		s->buf[num++] = 0;
++	}
++	for (i = 0; i < 8; i++) {
++		s->buf[56 + i] = (uint8_t)(nbits >> (56 - i * 8));
++	}
++	xnu_sha256_transform(s->h, s->buf, 1);
++
++	for (i = 0; i < 8; i++) {
++		digest[i * 4 + 0] = (uint8_t)(s->h[i] >> 24);
++		digest[i * 4 + 1] = (uint8_t)(s->h[i] >> 16);
++		digest[i * 4 + 2] = (uint8_t)(s->h[i] >> 8);
++		digest[i * 4 + 3] = (uint8_t)(s->h[i]);
++	}
++	memset(s, 0, sizeof(*s));
++}
++
++static void
++xnu_sha512_fb_init(xnu_sha512_fb_state *s, const uint64_t iv[8])
++{
++	memcpy(s->h, iv, sizeof(s->h));
++	s->nbits = 0;
++	s->num = 0;
++}
++
++static void
++xnu_sha512_fb_update(xnu_sha512_fb_state *s, const void *data, size_t len)
++{
++	const uint8_t *p = (const uint8_t *)data;
++
++	s->nbits += (uint64_t)len << 3;
++
++	if (s->num != 0) {
++		size_t need = CCSHA512_BLOCK_SIZE - s->num;
++		if (len < need) {
++			memcpy(s->buf + s->num, p, len);
++			s->num += (uint32_t)len;
++			return;
++		}
++		memcpy(s->buf + s->num, p, need);
++		xnu_sha512_transform(s->h, s->buf, 1);
++		s->num = 0;
++		p += need;
++		len -= need;
++	}
++
++	if (len >= CCSHA512_BLOCK_SIZE) {
++		size_t nblocks = len / CCSHA512_BLOCK_SIZE;
++		xnu_sha512_transform(s->h, p, nblocks);
++		p += nblocks * CCSHA512_BLOCK_SIZE;
++		len -= nblocks * CCSHA512_BLOCK_SIZE;
++	}
++
++	if (len != 0) {
++		memcpy(s->buf, p, len);
++		s->num = (uint32_t)len;
++	}
++}
++
++static void
++xnu_sha512_fb_final(uint8_t *digest, xnu_sha512_fb_state *s, size_t outlen)
++{
++	uint64_t nbits = s->nbits;
++	uint32_t num = s->num;
++	uint8_t full[CCSHA512_OUTPUT_SIZE];
++	unsigned i;
++
++	s->buf[num++] = 0x80;
++	if (num > 112) {
++		while (num < CCSHA512_BLOCK_SIZE) {
++			s->buf[num++] = 0;
++		}
++		xnu_sha512_transform(s->h, s->buf, 1);
++		num = 0;
++	}
++	while (num < 112) {
++		s->buf[num++] = 0;
++	}
++	for (i = 0; i < 8; i++) {
++		s->buf[112 + i] = 0;            /* high 64 bits of the 128-bit length */
++	}
++	for (i = 0; i < 8; i++) {
++		s->buf[120 + i] = (uint8_t)(nbits >> (56 - i * 8));
++	}
++	xnu_sha512_transform(s->h, s->buf, 1);
++
++	for (i = 0; i < 8; i++) {
++		full[i * 8 + 0] = (uint8_t)(s->h[i] >> 56);
++		full[i * 8 + 1] = (uint8_t)(s->h[i] >> 48);
++		full[i * 8 + 2] = (uint8_t)(s->h[i] >> 40);
++		full[i * 8 + 3] = (uint8_t)(s->h[i] >> 32);
++		full[i * 8 + 4] = (uint8_t)(s->h[i] >> 24);
++		full[i * 8 + 5] = (uint8_t)(s->h[i] >> 16);
++		full[i * 8 + 6] = (uint8_t)(s->h[i] >> 8);
++		full[i * 8 + 7] = (uint8_t)(s->h[i]);
++	}
++	memcpy(digest, full, outlen);
++	memset(s, 0, sizeof(*s));
++}
++
+ void
+ SHA256_Init(SHA256_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++
++	if (g_crypto_funcs == NULL) {
++		xnu_sha256_fb_init((xnu_sha256_fb_state *)ctx->ctx);
++		return;
++	}
++
+ 	di = g_crypto_funcs->ccsha256_di;
+ 
+ 	/* Make sure the context size for the digest info fits in the one we have */
+@@ -52,6 +444,12 @@ void
+ SHA256_Update(SHA256_CTX *ctx, const void *data, size_t len)
+ {
+ 	const struct ccdigest_info *di;
++
++	if (g_crypto_funcs == NULL) {
++		xnu_sha256_fb_update((xnu_sha256_fb_state *)ctx->ctx, data, len);
++		return;
++	}
++
+ 	di = g_crypto_funcs->ccsha256_di;
+ 
+ 	g_crypto_funcs->ccdigest_update_fn(di, ctx->ctx, len, data);
+@@ -61,6 +459,13 @@ void
+ SHA256_Final(void *digest, SHA256_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++
++	if (g_crypto_funcs == NULL) {
++		xnu_sha256_fb_final((uint8_t *)digest,
++		    (xnu_sha256_fb_state *)ctx->ctx);
++		return;
++	}
++
+ 	di = g_crypto_funcs->ccsha256_di;
+ 
+ 	ccdigest_final(di, ctx->ctx, digest);
+@@ -70,6 +475,13 @@ void
+ SHA384_Init(SHA384_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++
++	if (g_crypto_funcs == NULL) {
++		xnu_sha512_fb_init((xnu_sha512_fb_state *)ctx->ctx,
++		    xnu_sha384_iv);
++		return;
++	}
++
+ 	di = g_crypto_funcs->ccsha384_di;
+ 
+ 	/* Make sure the context size for the digest info fits in the one we have */
+@@ -84,6 +496,12 @@ void
+ SHA384_Update(SHA384_CTX *ctx, const void *data, size_t len)
+ {
+ 	const struct ccdigest_info *di;
++
++	if (g_crypto_funcs == NULL) {
++		xnu_sha512_fb_update((xnu_sha512_fb_state *)ctx->ctx, data, len);
++		return;
++	}
++
+ 	di = g_crypto_funcs->ccsha384_di;
+ 
+ 	g_crypto_funcs->ccdigest_update_fn(di, ctx->ctx, len, data);
+@@ -94,6 +512,13 @@ void
+ SHA384_Final(void *digest, SHA384_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++
++	if (g_crypto_funcs == NULL) {
++		xnu_sha512_fb_final((uint8_t *)digest,
++		    (xnu_sha512_fb_state *)ctx->ctx, CCSHA384_OUTPUT_SIZE);
++		return;
++	}
++
+ 	di = g_crypto_funcs->ccsha384_di;
+ 
+ 	ccdigest_final(di, ctx->ctx, digest);
+@@ -103,6 +528,13 @@ void
+ SHA512_Init(SHA512_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++
++	if (g_crypto_funcs == NULL) {
++		xnu_sha512_fb_init((xnu_sha512_fb_state *)ctx->ctx,
++		    xnu_sha512_iv);
++		return;
++	}
++
+ 	di = g_crypto_funcs->ccsha512_di;
+ 
+ 	/* Make sure the context size for the digest info fits in the one we have */
+@@ -117,6 +549,12 @@ void
+ SHA512_Update(SHA512_CTX *ctx, const void *data, size_t len)
+ {
+ 	const struct ccdigest_info *di;
++
++	if (g_crypto_funcs == NULL) {
++		xnu_sha512_fb_update((xnu_sha512_fb_state *)ctx->ctx, data, len);
++		return;
++	}
++
+ 	di = g_crypto_funcs->ccsha512_di;
+ 
+ 	g_crypto_funcs->ccdigest_update_fn(di, ctx->ctx, len, data);
+@@ -126,6 +564,13 @@ void
+ SHA512_Final(void *digest, SHA512_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++
++	if (g_crypto_funcs == NULL) {
++		xnu_sha512_fb_final((uint8_t *)digest,
++		    (xnu_sha512_fb_state *)ctx->ctx, CCSHA512_OUTPUT_SIZE);
++		return;
++	}
++
+ 	di = g_crypto_funcs->ccsha512_di;
+ 
+ 	ccdigest_final(di, ctx->ctx, digest);

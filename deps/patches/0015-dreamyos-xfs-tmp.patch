@@ -1,0 +1,1432 @@
+Add a bounded, writable RAM tree at the root image's empty /tmp.
+
+Keep disk inodes read-only. A name holds the temporary inode until unlink
+and open vnodes keep the data alive after unlink. Support regular files,
+subdirectories, symlinks, UNIX-domain sockets and local advisory locks.
+Use XNU unified buffer cache pages for read, write and shared file mappings.
+Limit the RAM backing store to 128 MiB and 4096 nodes.
+
+Traverse block directories sequentially for large icon and locale trees.
+The inode positions stay unchanged for the two-level index in mkxfs.py.
+
+diff --git a/bsd/xfs/xfs.h b/bsd/xfs/xfs.h
+index d9301af..eb04235 100644
+--- a/bsd/xfs/xfs.h
++++ b/bsd/xfs/xfs.h
+@@ -19,7 +19,7 @@
+  *   agblock 2                  xfs_agi         inode hdr       ('XAGI')
+  *   agblock 3                  (spare, AGFL)
+  *   agblock 4                  bnobt leaf      ('ABTB')
+- *   agblock 5                  inobt leaf      ('IABT')
++ *   agblock 5                  inobt root      ('IABT')
+  *   agblock XFS_AG_INODE_START inode chunks    ('IN' per inode)
+  *
+  * All on-disk metadata is big-endian; CRC32c covers each metadata block with
+@@ -170,6 +170,13 @@ struct xfs_inobt_rec {
+ 	uint64_t ir_free;               /* one bit per inode, 1 = free */
+ } __attribute__((__packed__));
+ 
++/* Level 1 points to linked level 0 leaves following the inode array.
++ * The read-only data path computes disk inode addresses directly. */
++struct xfs_inobt_ptr {
++	uint32_t firstino;
++	uint32_t leafblock;
++} __attribute__((__packed__));
++
+ struct xfs_inobt_block {
+ 	uint32_t bt_magic;
+ 	uint16_t bt_level;
+@@ -257,6 +264,15 @@ struct xfs_extent {
+ 	uint32_t        xe_blockcount;
+ };
+ 
++/* RAM names belong to one directory. Each linked inode holds a reference
++ * independently of its vnode, so reclaim cannot discard temporary files. */
++struct xfs_tmp {
++	struct xfs_inode *parent, *first, *next;
++	off_t cookie, end;
++	struct timespec atime, mtime, ctime, birth;
++	char name[NAME_MAX + 1];
++};
++
+ struct xfs_inode {
+ 	xfs_ino_t               i_ino;
+ 	struct xfs_mount        *i_mount;
+@@ -274,6 +290,8 @@ struct xfs_inode {
+ 	struct xfs_extent       *i_extents;     /* kmem-backed, i_nextents long */
+ 	uint8_t                 *i_data;        /* local (shortform dir) data */
+ 	uint32_t                i_datalen;
++	struct xfs_tmp         *i_tmp;
++	bool                    i_creating;
+ 	vnode_t                 i_vnode;
+ 	uint32_t                i_refcnt;
+ 	struct xfs_inode       *i_hashnext;      /* in-core inode hash chain */
+@@ -309,6 +327,11 @@ struct xfs_mount {
+ 	lck_mtx_t               x_ihashlock;    /* protects the in-core inode hash */
+ 	uint32_t                x_ihashmask;
+ 	struct xfs_inode      **x_ihash;
++	lck_mtx_t               x_tmplock;      /* RAM namespace, data and metadata */
++	lck_mtx_t               x_tmpwrite;      /* serialize writes and size changes */
++	uint32_t                x_tmpcount;
++	uint32_t                x_tmpbytes;
++	uint32_t                x_tmpnext;
+ 	uint32_t                x_flags;
+ };
+ 
+@@ -327,9 +350,17 @@ extern void xfs_sb_to_mount(struct xfs_mount *mp, const struct xfs_sb *sb);
+ extern int xfs_iget(struct xfs_mount *mp, xfs_ino_t ino, struct xfs_inode **ipp);
+ extern void xfs_iput(struct xfs_inode *ip);
+ extern int xfs_bmap_lookup(struct xfs_inode *ip, xfs_fileoff_t off, xfs_fsblock_t *bno, uint32_t *len);
+-extern int xfs_dir_read(struct xfs_inode *dip, uint32_t index, xfs_ino_t *inop, uint8_t *ftypep, char *name, size_t *namelenp);
++struct xfs_dir_cursor {
++	uint64_t block;
++	uint32_t offset;
++	uint8_t *buffer;
++};
++extern void xfs_dir_end(struct xfs_dir_cursor *cursor);
++extern int xfs_dir_next(struct xfs_inode *dip, struct xfs_dir_cursor *cursor, xfs_ino_t *inop, uint8_t *ftypep, char *name, size_t *namelenp);
+ extern int xfs_dir_lookupname(struct xfs_inode *dip, const char *name, size_t namelen, xfs_ino_t *inop, uint8_t *ftypep);
+ 
++extern void xfs_tmp_mount(struct xfs_mount *mp);
++
+ /* helpers shared by vnops */
+ extern int xfs_inode_to_vnode(struct xfs_inode *ip, vnode_t *vpp);
+ 
+diff --git a/bsd/xfs/xfs_subr.c b/bsd/xfs/xfs_subr.c
+index f01440d..c964bb3 100644
+--- a/bsd/xfs/xfs_subr.c
++++ b/bsd/xfs/xfs_subr.c
+@@ -156,6 +156,14 @@ xfs_inode_alloc(void)
+ static void
+ xfs_inode_free(struct xfs_inode *ip)
+ {
++	if (ip->i_tmp) {
++		struct xfs_mount *mp = ip->i_mount;
++		lck_mtx_lock(&mp->x_tmplock);
++		mp->x_tmpcount--;
++		mp->x_tmpbytes -= ip->i_datalen;
++		lck_mtx_unlock(&mp->x_tmplock);
++		kfree_type(struct xfs_tmp, ip->i_tmp);
++	}
+ 	if (ip->i_extents) {
+ 		kfree_data(ip->i_extents,
+ 		    ip->i_nextents * sizeof(struct xfs_extent));
+@@ -304,7 +312,7 @@ xfs_iget(struct xfs_mount *mp, xfs_ino_t ino, struct xfs_inode **ipp)
+ 
+ 	*ipp = NULL;
+ 
+-	if (ino == 0 || ino >= (mp->x_dblocks << XFS_INOPBLOG)) {
++	if (ino == 0) {
+ 		return EINVAL;
+ 	}
+ 
+@@ -321,6 +329,10 @@ xfs_iget(struct xfs_mount *mp, xfs_ino_t ino, struct xfs_inode **ipp)
+ 	}
+ 	lck_mtx_unlock(&mp->x_ihashlock);
+ 
++	/* RAM inodes exist only in the hash, beyond the disk inode range. */
++	if (ino >= (mp->x_dblocks << XFS_INOPBLOG)) {
++		return ENOENT;
++	}
+ 	err = xfs_inode_read(mp, ino, &nip);
+ 	if (err) {
+ 		return err;
+@@ -409,124 +421,88 @@ xfs_bmap_lookup(struct xfs_inode *ip, xfs_fileoff_t off,
+ /* Directories                                                              */
+ /* ------------------------------------------------------------------------ */
+ 
+-/*
+- * Enumerate directory entries.  'index' selects the index-th entry stored in
+- * the directory (0 is its first entry).  Returns 0 and fills in the entry, or
+- * ENOENT when the index is past the end.
+- *
+- * "." and ".." are stored on disk like any other entry; XNU's namei resolves
+- * them itself (bsd/vfs/vfs_lookup.c), so they are enumerated here verbatim
+- * rather than being synthesised.
+- */
++/* Sequential scans of disk directories share one buffer across entries.
++ * Both local and block-format entries have a 12-byte prefix. Only the
++ * block format stores the trailing NUL and pads to a block boundary. */
++void
++xfs_dir_end(struct xfs_dir_cursor *cursor)
++{
++	if (cursor->buffer) {
++		kfree_data(cursor->buffer, XFS_BLOCKSIZE);
++	}
++}
++
+ int
+-xfs_dir_read(struct xfs_inode *dip, uint32_t index, xfs_ino_t *inop,
++xfs_dir_next(struct xfs_inode *dip, struct xfs_dir_cursor *cursor, xfs_ino_t *inop,
+     uint8_t *ftypep, char *name, size_t *namelenp)
+ {
+-	struct xfs_mount *mp = dip->i_mount;
+-
+-	if (dip->i_format == XFS_DINODE_FMT_LOCAL) {
+-		struct xfs_dir2_sf_hdr *sf = (struct xfs_dir2_sf_hdr *)(void *)dip->i_data;
+-		uint8_t *p, *end;
+-		uint32_t n = 0;
+-
+-		if (dip->i_datalen < sizeof(struct xfs_dir2_sf_hdr) ||
+-		    OSSwapBigToHostInt32(sf->sf_magic) != XFS_DIR2_SF_MAGIC) {
+-			return ENOENT;
+-		}
+-		p = sf->sf_data;
+-		end = dip->i_data + dip->i_datalen;
+-		while (p + sizeof(struct xfs_dir2_sf_entry) <= end) {
+-			struct xfs_dir2_sf_entry *e = (struct xfs_dir2_sf_entry *)(void *)p;
+-			uint16_t nlen = OSSwapBigToHostInt16(e->se_namelen);
+-			size_t rec = sizeof(struct xfs_dir2_sf_entry) + nlen;
+-			if (nlen == 0 || p + rec > end) {
+-				break;
+-			}
+-			if (n == index) {
+-				memcpy(name, e->se_name, nlen);
+-				name[nlen] = '\0';
+-				*namelenp = nlen;
+-				*inop = OSSwapBigToHostInt64(e->se_ino);
+-				*ftypep = e->se_ftype;
+-				return 0;
+-			}
+-			n++;
+-			p += rec;
+-		}
+-		return ENOENT;
+-	} else if (dip->i_format == XFS_DINODE_FMT_EXTENTS) {
+-		char *blk = kalloc_data(XFS_BLOCKSIZE, Z_WAITOK | Z_ZERO);
+-		uint32_t n = 0;
+-		int err;
+-		uint64_t nblocks = (dip->i_size + XFS_BLOCKSIZE - 1) / XFS_BLOCKSIZE;
++	bool local = dip->i_format == XFS_DINODE_FMT_LOCAL;
++	uint32_t limit = local ? dip->i_datalen : XFS_BLOCKSIZE;
++	uint8_t *data = dip->i_data;
+ 
+-		if (blk == NULL) {
++	if (!local && !cursor->buffer) {
++		cursor->buffer = kalloc_data(XFS_BLOCKSIZE, Z_WAITOK);
++		if (!cursor->buffer) {
+ 			return ENOMEM;
+ 		}
+-		for (uint64_t b = 0; b < nblocks; b++) {
+-			xfs_fsblock_t fsb;
+-			uint32_t contig;
+-			uint32_t off = 0;
+-
+-			err = xfs_bmap_lookup(dip, b, &fsb, &contig);
+-			if (err) {
+-				continue;
++	}
++	while (cursor->block * XFS_BLOCKSIZE < dip->i_size) {
++		if (!local) {
++			data = cursor->buffer;
++			if (!cursor->offset) {
++				xfs_fsblock_t fsb;
++				uint32_t contig;
++				int err = xfs_bmap_lookup(dip, cursor->block, &fsb, &contig);
++				if (err) {
++					return err;
++				}
++				err = xfs_read_meta(dip->i_mount, fsb, data, XFS_BLOCKSIZE);
++				if (err) {
++					return err;
++				}
+ 			}
+-			err = xfs_read_meta(mp, fsb, blk, XFS_BLOCKSIZE);
+-			if (err) {
+-				kfree_data(blk, XFS_BLOCKSIZE);
+-				return err;
++		}
++		if (!cursor->offset) {
++			uint32_t magic = local ? XFS_DIR2_SF_MAGIC : XFS_DIR2_BLOCK_MAGIC;
++			if (limit < sizeof(struct xfs_dir2_data_hdr) || OSReadBigInt32(data, 0) != magic) {
++				return EIO;
+ 			}
+-			off = sizeof(struct xfs_dir2_data_hdr);
+-			while (off + sizeof(struct xfs_dir2_data_entry) <= XFS_BLOCKSIZE) {
+-				struct xfs_dir2_data_entry *e =
+-				    (struct xfs_dir2_data_entry *)(void *)(blk + off);
+-				uint16_t nlen = OSSwapBigToHostInt16(e->de_namelen);
+-				size_t rec = XFS_DIR2_DATA_ENTSIZE(nlen);
+-				if (nlen == 0 || off + rec > XFS_BLOCKSIZE) {
+-					break;
+-				}
+-				if (n == index) {
+-					memcpy(name, e->de_name, nlen);
+-					name[nlen] = '\0';
+-					*namelenp = nlen;
+-					*inop = OSSwapBigToHostInt64(e->de_ino);
+-					*ftypep = e->de_ftype;
+-					kfree_data(blk, XFS_BLOCKSIZE);
+-					return 0;
++			cursor->offset = sizeof(struct xfs_dir2_data_hdr);
++		}
++		if (cursor->offset + sizeof(struct xfs_dir2_data_entry) <= limit) {
++			struct xfs_dir2_data_entry *e = (void *)(data + cursor->offset);
++			uint16_t nlen = OSSwapBigToHostInt16(e->de_namelen);
++			size_t rec = sizeof(*e) + nlen + (local ? 0 : 1);
++			if (nlen) {
++				if (nlen > NAME_MAX || cursor->offset + rec > limit) {
++					return EIO;
+ 				}
+-				n++;
+-				off += rec;
++				memcpy(name, e->de_name, nlen);
++				name[nlen] = 0;
++				*namelenp = nlen;
++				*inop = OSSwapBigToHostInt64(e->de_ino);
++				*ftypep = e->de_ftype;
++				cursor->offset += rec;
++				return 0;
+ 			}
+ 		}
+-		kfree_data(blk, XFS_BLOCKSIZE);
+-		return ENOENT;
++		cursor->block++;
++		cursor->offset = 0;
+ 	}
+-
+ 	return ENOENT;
+ }
+ 
+-/*
+- * Look up a single component in a directory.  Returns 0 (found), ENOENT, or an
+- * I/O error.
+- */
+ int
+ xfs_dir_lookupname(struct xfs_inode *dip, const char *name, size_t namelen,
+     xfs_ino_t *inop, uint8_t *ftypep)
+ {
+-	char buf[MAXNAMLEN + 1];
+-	size_t got = 0;
+-	uint32_t index = 0;
++	struct xfs_dir_cursor cursor = {0};
++	char buf[NAME_MAX + 1];
++	size_t got;
+ 	int err;
+-
+-	for (;;) {
+-		err = xfs_dir_read(dip, index, inop, ftypep, buf, &got);
+-		if (err) {
+-			return err;
+-		}
+-		if (got == namelen && memcmp(buf, name, namelen) == 0) {
+-			return 0;
+-		}
+-		index++;
+-	}
++	do {
++		err = xfs_dir_next(dip, &cursor, inop, ftypep, buf, &got);
++	} while (!err && (got != namelen || memcmp(buf, name, namelen)));
++	xfs_dir_end(&cursor);
++	return err;
+ }
+diff --git a/bsd/xfs/xfs_vfsops.c b/bsd/xfs/xfs_vfsops.c
+index c728d4c..a04fcdf 100644
+--- a/bsd/xfs/xfs_vfsops.c
++++ b/bsd/xfs/xfs_vfsops.c
+@@ -68,19 +68,27 @@ int
+ xfs_inode_to_vnode(struct xfs_inode *ip, vnode_t *vpp)
+ {
+ 	struct vnode_fsparam vnfs_param;
++	struct xfs_mount *mp = ip->i_mount;
++	vnode_t vp;
+ 	int err;
+ 
+-	lck_mtx_lock(&ip->i_mount->x_ihashlock);
+-	if (ip->i_vnode != NULL) {
+-		vnode_t vp = ip->i_vnode;
+-		lck_mtx_unlock(&ip->i_mount->x_ihashlock);
+-		err = vnode_get(vp);
+-		if (err == 0) {
++	/* Do not hold our lock across vnode_create() or vnode_getwithvid().
++	 * Either can wait for another vnode's reclaim operation. */
++	lck_mtx_lock(&mp->x_ihashlock);
++	while (ip->i_creating) {
++		msleep(&ip->i_creating, &mp->x_ihashlock, PRIBIO, "xfs_vnode", NULL);
++	}
++	if ((vp = ip->i_vnode) != NULL) {
++		uint32_t vid = vnode_vid(vp);
++		lck_mtx_unlock(&mp->x_ihashlock);
++		err = vnode_getwithvid(vp, vid);
++		if (!err) {
+ 			*vpp = vp;
+ 		}
+ 		return err;
+ 	}
+-	lck_mtx_unlock(&ip->i_mount->x_ihashlock);
++	ip->i_creating = true;
++	lck_mtx_unlock(&mp->x_ihashlock);
+ 
+ 	bzero(&vnfs_param, sizeof(vnfs_param));
+ 	vnfs_param.vnfs_mp = ip->i_mount->x_mount;
+@@ -96,17 +104,17 @@ xfs_inode_to_vnode(struct xfs_inode *ip, vnode_t *vpp)
+ 	vnfs_param.vnfs_cnp = NULL;
+ 	vnfs_param.vnfs_flags = VNFS_CANTCACHE | VNFS_NOCACHE;
+ 
+-	err = vnode_create(VNCREATE_FLAVOR, VCREATESIZE, &vnfs_param, &ip->i_vnode);
+-	if (err) {
+-		return err;
++	err = vnode_create(VNCREATE_FLAVOR, VCREATESIZE, &vnfs_param, &vp);
++	lck_mtx_lock(&mp->x_ihashlock);
++	if (!err) {
++		ip->i_vnode = vp;
++		ip->i_refcnt++;         /* the vnode now holds a reference */
++		*vpp = vp;
+ 	}
+-
+-	lck_mtx_lock(&ip->i_mount->x_ihashlock);
+-	ip->i_refcnt++;         /* the vnode now holds a reference */
+-	lck_mtx_unlock(&ip->i_mount->x_ihashlock);
+-
+-	*vpp = ip->i_vnode;
+-	return 0;
++	ip->i_creating = false;
++	wakeup(&ip->i_creating);
++	lck_mtx_unlock(&mp->x_ihashlock);
++	return err;
+ }
+ 
+ /* ------------------------------------------------------------------------ */
+@@ -142,11 +150,12 @@ xfs_selftest_list(struct xfs_inode *dir)
+ 	uint8_t ftype;
+ 	char name[NAME_MAX + 1];
+ 	size_t namelen;
++	struct xfs_dir_cursor cursor = {0};
+ 	uint32_t index;
+ 	int err;
+ 
+ 	for (index = 0; ; index++) {
+-		err = xfs_dir_read(dir, index, &ino, &ftype, name, &namelen);
++		err = xfs_dir_next(dir, &cursor, &ino, &ftype, name, &namelen);
+ 		if (err == ENOENT) {
+ 			break;
+ 		}
+@@ -158,6 +167,7 @@ xfs_selftest_list(struct xfs_inode *dir)
+ 		printf("xfs: selftest:   [%2u] %-12s ino=%-6llu %s\n",
+ 		    index, name, ino, xfs_selftest_ftname(ftype));
+ 	}
++	xfs_dir_end(&cursor);
+ }
+ 
+ static uint32_t
+@@ -404,6 +414,8 @@ xfs_mount(struct mount *mp, vnode_t devvp, __unused user_addr_t data,
+ 	mp->mnt_flag |= MNT_RDONLY | MNT_LOCAL;
+ 
+ 	lck_mtx_init(&xmp->x_ihashlock, xfs_lock_grp, LCK_ATTR_NULL);
++	lck_mtx_init(&xmp->x_tmplock, xfs_lock_grp, LCK_ATTR_NULL);
++	lck_mtx_init(&xmp->x_tmpwrite, xfs_lock_grp, LCK_ATTR_NULL);
+ 	xmp->x_ihashmask = XFS_IHASHSIZE - 1;
+ 	xmp->x_ihash = kalloc_data(sizeof(struct xfs_inode *) * XFS_IHASHSIZE,
+ 	    Z_WAITOK | Z_ZERO);
+@@ -414,6 +426,8 @@ xfs_mount(struct mount *mp, vnode_t devvp, __unused user_addr_t data,
+ 
+ 	mp->mnt_data = (void *)xmp;
+ 	mp->mnt_devblocksize = DEV_BSIZE;
++	/* Let XNU own flock and fcntl lock state for local vnodes. */
++	vfs_setlocklocal(mp);
+ 
+ 	sf = &mp->mnt_vfsstat;
+ 	bzero(sf, sizeof(*sf));
+@@ -446,6 +460,7 @@ xfs_mount(struct mount *mp, vnode_t devvp, __unused user_addr_t data,
+ 	    uuid_buf[12], uuid_buf[13], uuid_buf[14], uuid_buf[15]);
+ 
+ 	kfree_data(sb, XFS_BLOCKSIZE);
++	xfs_tmp_mount(xmp);
+ 	xfs_selftest(xmp);
+ 	return 0;
+ 
+@@ -478,7 +493,7 @@ xfs_unmount(struct mount *mp, int mntflags, vfs_context_t ctx)
+ 	}
+ 
+ 	if (xmp) {
+-		/* Any inodes still in the hash are leaks; free them defensively. */
++		/* Drop the remaining directory references, including RAM files. */
+ 		for (uint32_t b = 0; b <= xmp->x_ihashmask; b++) {
+ 			struct xfs_inode *ip = xmp->x_ihash[b];
+ 			while (ip) {
+@@ -492,6 +507,8 @@ xfs_unmount(struct mount *mp, int mntflags, vfs_context_t ctx)
+ 			    sizeof(struct xfs_inode *) * XFS_IHASHSIZE);
+ 		}
+ 		lck_mtx_destroy(&xmp->x_ihashlock, xfs_lock_grp);
++		lck_mtx_destroy(&xmp->x_tmplock, xfs_lock_grp);
++		lck_mtx_destroy(&xmp->x_tmpwrite, xfs_lock_grp);
+ 		kfree_type(struct xfs_mount, xmp);
+ 	}
+ 	mp->mnt_data = NULL;
+diff --git a/bsd/xfs/xfs_vnops.c b/bsd/xfs/xfs_vnops.c
+index 6097580..d6da8cc 100644
+--- a/bsd/xfs/xfs_vnops.c
++++ b/bsd/xfs/xfs_vnops.c
+@@ -5,6 +5,10 @@
+  */
+ 
+ #include <sys/param.h>
++#include <sys/time.h>
++#include <sys/fcntl.h>
++#include <kern/kalloc.h>
++#include <kern/zalloc.h>
+ #include <sys/systm.h>
+ #include <sys/types.h>
+ #include <sys/errno.h>
+@@ -49,6 +53,631 @@ xfs_ftype_to_dt(uint8_t ftype)
+ 	}
+ }
+ 
++/* A writable, bounded RAM subtree at the root image's empty /tmp. The
++ * backing device and every other disk inode remain immutable. No disk
++ * space is used for file data or metadata in this subtree. */
++#define XFS_TMP_SPACE    (128U * 1024 * 1024)
++#define XFS_TMP_NODES    4096
++#define XFS_TMP_BASE     0x40000000U /* fits in the traditional Darwin dirent */
++
++static void
++xfs_tmp_init(struct xfs_inode *ip, struct xfs_tmp *tmp)
++{
++	ip->i_tmp = tmp;
++	nanotime(&tmp->birth);
++	tmp->atime = tmp->mtime = tmp->ctime = tmp->birth;
++	if ((ip->i_mode & S_IFMT) == S_IFDIR) {
++		ip->i_nlink = 2;
++		ip->i_size = tmp->end = XFS_DIRSIZ(1) + XFS_DIRSIZ(2);
++	} else {
++		ip->i_nlink = 1;
++	}
++}
++
++void
++xfs_tmp_mount(struct xfs_mount *mp)
++{
++	struct xfs_inode *root = NULL, *dip = NULL;
++	struct xfs_tmp *tmp;
++	struct xfs_dir_cursor cursor = {0};
++	char name[NAME_MAX + 1];
++	size_t size;
++	xfs_ino_t ino;
++	uint8_t type;
++
++	if (!(mp->x_mount->mnt_flag & MNT_ROOTFS) ||
++	    (mp->x_dblocks << XFS_INOPBLOG) > XFS_TMP_BASE ||
++	    xfs_iget(mp, mp->x_rootino, &root) ||
++	    xfs_dir_lookupname(root, "tmp", 3, &ino, &type) || type != XFS_DIR3_FT_DIR ||
++	    xfs_iget(mp, ino, &dip) || (dip->i_mode & S_IFMT) != S_IFDIR ||
++	    xfs_dir_next(dip, &cursor, &ino, &type, name, &size) || strcmp(name, ".") ||
++	    xfs_dir_next(dip, &cursor, &ino, &type, name, &size) || strcmp(name, "..") ||
++	    xfs_dir_next(dip, &cursor, &ino, &type, name, &size) != ENOENT) {
++		goto out;
++	}
++	tmp = kalloc_type(struct xfs_tmp, Z_WAITOK | Z_ZERO);
++	if (!tmp) {
++		goto out;
++	}
++	xfs_tmp_init(dip, tmp);
++	dip->i_mode = S_IFDIR | 01777;
++	/* The two dot entries are synthesized by xfs_tmp_readdir. */
++	if (dip->i_data) {
++		kfree_data(dip->i_data, dip->i_datalen);
++		dip->i_data = NULL;
++		dip->i_datalen = 0;
++	}
++	mp->x_tmpnext = XFS_TMP_BASE;
++	mp->x_tmpcount = 1;
++	mp->x_mount->mnt_flag &= ~MNT_RDONLY;
++	printf("xfs: writable /tmp in RAM (%u MiB)\n", XFS_TMP_SPACE >> 20);
++	dip = NULL; /* the root directory owns this reference until unmount */
++out:
++	xfs_dir_end(&cursor);
++	xfs_iput(dip);
++	xfs_iput(root);
++}
++
++/* All namespace helpers run under x_tmplock. Recheck both name and inode
++ * when committing changes, since lookup may race rename or unlink. */
++static struct xfs_inode *
++xfs_tmp_find(struct xfs_inode *dir, struct componentname *cnp)
++{
++	struct xfs_inode *ip;
++	for (ip = dir->i_tmp->first; ip; ip = ip->i_tmp->next) {
++		if (!memcmp(ip->i_tmp->name, cnp->cn_nameptr, cnp->cn_namelen) &&
++		    !ip->i_tmp->name[cnp->cn_namelen]) {
++			return ip;
++		}
++	}
++	return NULL;
++}
++
++static int
++xfs_tmp_lookup(struct xfs_inode *dir, struct componentname *cnp, vnode_t *vpp)
++{
++	struct xfs_mount *mp = dir->i_mount;
++	struct xfs_inode *ip;
++	xfs_ino_t ino;
++	int err;
++
++	lck_mtx_lock(&mp->x_tmplock);
++	if (cnp->cn_namelen == 1 && cnp->cn_nameptr[0] == '.') {
++		ino = dir->i_ino;
++	} else if (cnp->cn_flags & ISDOTDOT) {
++		ino = dir->i_tmp->parent ? dir->i_tmp->parent->i_ino : mp->x_rootino;
++	} else {
++		ip = xfs_tmp_find(dir, cnp);
++		if (!ip) {
++			lck_mtx_unlock(&mp->x_tmplock);
++			if ((cnp->cn_flags & ISLASTCN) &&
++			    (cnp->cn_nameiop == CREATE || cnp->cn_nameiop == RENAME)) {
++				return EJUSTRETURN;
++			}
++			return ENOENT;
++		}
++		ino = ip->i_ino;
++	}
++	lck_mtx_unlock(&mp->x_tmplock);
++	err = xfs_iget(mp, ino, &ip);
++	if (!err) {
++		err = xfs_inode_to_vnode(ip, vpp);
++		xfs_iput(ip);
++	}
++	return err;
++}
++
++static void
++xfs_tmp_attach(struct xfs_inode *dir, struct xfs_inode *ip, struct componentname *cnp)
++{
++	struct xfs_tmp *tmp = ip->i_tmp;
++	struct xfs_inode **tail = &dir->i_tmp->first;
++	size_t size = XFS_DIRSIZ(cnp->cn_namelen);
++
++	while (*tail) {
++		tail = &(*tail)->i_tmp->next;
++	}
++	*tail = ip;
++	tmp->parent = dir;
++	memcpy(tmp->name, cnp->cn_nameptr, cnp->cn_namelen);
++	tmp->name[cnp->cn_namelen] = 0;
++	tmp->cookie = dir->i_tmp->end;
++	dir->i_tmp->end += size;
++	dir->i_size += size;
++	dir->i_gen++;
++	if ((ip->i_mode & S_IFMT) == S_IFDIR) {
++		dir->i_nlink++;
++	}
++	nanotime(&tmp->ctime);
++	dir->i_tmp->ctime = dir->i_tmp->mtime = tmp->ctime;
++}
++
++static void
++xfs_tmp_detach(struct xfs_inode *dir, struct xfs_inode *ip)
++{
++	struct xfs_tmp *tmp = ip->i_tmp;
++	struct xfs_inode **link = &dir->i_tmp->first;
++	while (*link != ip) {
++		link = &(*link)->i_tmp->next;
++	}
++	*link = tmp->next;
++	tmp->parent = tmp->next = NULL;
++	dir->i_size -= XFS_DIRSIZ(strlen(tmp->name));
++	dir->i_gen++;
++	if ((ip->i_mode & S_IFMT) == S_IFDIR) {
++		dir->i_nlink--;
++	}
++	nanotime(&tmp->ctime);
++	dir->i_tmp->ctime = dir->i_tmp->mtime = tmp->ctime;
++}
++
++static int
++xfs_tmp_create(vnode_t dvp, vnode_t *vpp, struct componentname *cnp,
++    struct vnode_attr *vap, mode_t type, const char *target)
++{
++	struct xfs_inode *dir = vnode_fsnode(dvp), *ip;
++	struct xfs_mount *mp = dir->i_mount;
++	struct xfs_tmp *tmp;
++	uint32_t bucket, size = target ? strlen(target) : 0;
++	int err;
++
++	*vpp = NULL;
++	if (!dir->i_tmp) {
++		return EROFS;
++	}
++	if (cnp->cn_namelen > NAME_MAX || size >= PATH_MAX) {
++		return ENAMETOOLONG;
++	}
++	lck_mtx_lock(&mp->x_tmplock);
++	if (mp->x_tmpcount >= XFS_TMP_NODES || mp->x_tmpnext == UINT32_MAX ||
++	    size > XFS_TMP_SPACE - mp->x_tmpbytes) {
++		lck_mtx_unlock(&mp->x_tmplock);
++		return ENOSPC;
++	}
++	ip = kalloc_type(struct xfs_inode, Z_WAITOK | Z_ZERO);
++	tmp = kalloc_type(struct xfs_tmp, Z_WAITOK | Z_ZERO);
++	if (!ip || !tmp || (size && !(ip->i_data = kalloc_data(size, Z_WAITOK)))) {
++		if (ip) {
++			kfree_type(struct xfs_inode, ip);
++		}
++		if (tmp) {
++			kfree_type(struct xfs_tmp, tmp);
++		}
++		lck_mtx_unlock(&mp->x_tmplock);
++		return ENOMEM;
++	}
++	mp->x_tmpcount++;
++	mp->x_tmpbytes += size;
++	ip->i_mount = mp;
++	ip->i_ino = mp->x_tmpnext++;
++	ip->i_refcnt = 1;
++	ip->i_mode = type | (vap->va_mode & 07777);
++	ip->i_uid = vap->va_uid;
++	ip->i_gid = vap->va_gid;
++	if (size) {
++		ip->i_format = XFS_DINODE_FMT_LOCAL;
++		ip->i_datalen = ip->i_size = size;
++		memcpy(ip->i_data, target, size);
++	}
++	xfs_tmp_init(ip, tmp);
++	lck_mtx_unlock(&mp->x_tmplock);
++
++	/* Allocate the vnode before publishing the new directory entry. */
++	err = xfs_inode_to_vnode(ip, vpp);
++	if (err) {
++		xfs_iput(ip);
++		return err;
++	}
++	lck_mtx_lock(&mp->x_tmplock);
++	if (!dir->i_nlink || xfs_tmp_find(dir, cnp)) {
++		err = dir->i_nlink ? EEXIST : ENOENT;
++		lck_mtx_unlock(&mp->x_tmplock);
++		vnode_recycle(*vpp);
++		vnode_put(*vpp);
++		*vpp = NULL;
++		xfs_iput(ip);
++		return err;
++	}
++	bucket = ip->i_ino & mp->x_ihashmask;
++	lck_mtx_lock(&mp->x_ihashlock);
++	ip->i_hashnext = mp->x_ihash[bucket];
++	mp->x_ihash[bucket] = ip;
++	lck_mtx_unlock(&mp->x_ihashlock);
++	xfs_tmp_attach(dir, ip, cnp);
++	lck_mtx_unlock(&mp->x_tmplock);
++	VATTR_SET_SUPPORTED(vap, va_mode);
++	VATTR_SET_SUPPORTED(vap, va_uid);
++	VATTR_SET_SUPPORTED(vap, va_gid);
++	VATTR_SET_SUPPORTED(vap, va_type);
++	return 0;
++}
++
++static int
++xfs_create(struct vnop_create_args *ap)
++{
++	if (ap->a_vap->va_type != VREG) {
++		return ENOTSUP;
++	}
++	return xfs_tmp_create(ap->a_dvp, ap->a_vpp, ap->a_cnp, ap->a_vap, S_IFREG, NULL);
++}
++
++static int
++xfs_mknod(struct vnop_mknod_args *ap)
++{
++	/* BSD's unp_bind holds a vnode reference for the socket lifetime. */
++	if (ap->a_vap->va_type != VSOCK) {
++		return ENOTSUP;
++	}
++	return xfs_tmp_create(ap->a_dvp, ap->a_vpp, ap->a_cnp, ap->a_vap, S_IFSOCK, NULL);
++}
++
++static int
++xfs_mkdir(struct vnop_mkdir_args *ap)
++{
++	return xfs_tmp_create(ap->a_dvp, ap->a_vpp, ap->a_cnp, ap->a_vap, S_IFDIR, NULL);
++}
++
++static int
++xfs_symlink(struct vnop_symlink_args *ap)
++{
++	return xfs_tmp_create(ap->a_dvp, ap->a_vpp, ap->a_cnp, ap->a_vap, S_IFLNK, ap->a_target);
++}
++
++static int
++xfs_tmp_remove(vnode_t dvp, vnode_t vp, struct componentname *cnp, bool isdir)
++{
++	struct xfs_inode *dir = vnode_fsnode(dvp), *ip = vnode_fsnode(vp);
++	struct xfs_mount *mp = dir->i_mount;
++	int err = 0;
++	if (!dir->i_tmp || !ip->i_tmp) {
++		return EROFS;
++	}
++	lck_mtx_lock(&mp->x_tmplock);
++	if (xfs_tmp_find(dir, cnp) != ip) {
++		err = ENOENT;
++	} else if (isdir != (vnode_vtype(vp) == VDIR)) {
++		err = isdir ? ENOTDIR : EISDIR;
++	} else if (ip->i_tmp->first) {
++		err = ENOTEMPTY;
++	} else {
++		xfs_tmp_detach(dir, ip);
++		ip->i_nlink = 0;
++	}
++	lck_mtx_unlock(&mp->x_tmplock);
++	if (!err) {
++		cache_purge(vp);
++		vnode_recycle(vp);
++		xfs_iput(ip);
++	}
++	return err;
++}
++
++static int
++xfs_remove(struct vnop_remove_args *ap)
++{
++	return xfs_tmp_remove(ap->a_dvp, ap->a_vp, ap->a_cnp, false);
++}
++
++static int
++xfs_rmdir(struct vnop_rmdir_args *ap)
++{
++	return xfs_tmp_remove(ap->a_dvp, ap->a_vp, ap->a_cnp, true);
++}
++
++static int
++xfs_rename(struct vnop_rename_args *ap)
++{
++	struct xfs_inode *from = vnode_fsnode(ap->a_fdvp), *to = vnode_fsnode(ap->a_tdvp);
++	struct xfs_inode *ip = vnode_fsnode(ap->a_fvp);
++	struct xfs_inode *victim = ap->a_tvp ? vnode_fsnode(ap->a_tvp) : NULL;
++	struct xfs_mount *mp = from->i_mount;
++	int err = 0;
++	if (!from->i_tmp || !to->i_tmp || !ip->i_tmp || (victim && !victim->i_tmp)) {
++		return EROFS;
++	}
++	lck_mtx_lock(&mp->x_tmplock);
++	if (xfs_tmp_find(from, ap->a_fcnp) != ip || !to->i_nlink ||
++	    xfs_tmp_find(to, ap->a_tcnp) != victim) {
++		err = ENOENT;
++		goto out;
++	}
++	if (ip == victim) {
++		goto out;
++	}
++	for (struct xfs_inode *p = to; p; p = p->i_tmp->parent) {
++		if (ip == p) {
++			err = EINVAL;
++			goto out;
++		}
++	}
++	if (victim) {
++		bool directory = vnode_vtype(ap->a_tvp) == VDIR;
++		if (directory != (vnode_vtype(ap->a_fvp) == VDIR)) {
++			err = directory ? EISDIR : ENOTDIR;
++			goto out;
++		}
++		if (victim->i_tmp->first) {
++			err = ENOTEMPTY;
++			goto out;
++		}
++		xfs_tmp_detach(to, victim);
++		victim->i_nlink = 0;
++	}
++	xfs_tmp_detach(from, ip);
++	xfs_tmp_attach(to, ip, ap->a_tcnp);
++out:
++	lck_mtx_unlock(&mp->x_tmplock);
++	if (!err && victim && victim != ip) {
++		cache_purge(ap->a_tvp);
++		vnode_recycle(ap->a_tvp);
++		xfs_iput(victim);
++	}
++	return err;
++}
++
++static int
++xfs_renamex(struct vnop_renamex_args *ap)
++{
++	struct vnop_rename_args args = {
++		.a_fdvp = ap->a_fdvp, .a_fvp = ap->a_fvp, .a_fcnp = ap->a_fcnp,
++		.a_tdvp = ap->a_tdvp, .a_tvp = ap->a_tvp, .a_tcnp = ap->a_tcnp,
++	};
++	if (ap->a_flags & ~VFS_RENAME_EXCL) {
++		return ENOTSUP;
++	}
++	if ((ap->a_flags & VFS_RENAME_EXCL) && ap->a_tvp) {
++		return EEXIST;
++	}
++	return xfs_rename(&args);
++}
++
++/* Keep the entire scratch space bounded, including unlinked open files.
++ * Reserve by pages, grow geometrically for appends and return unused pages
++ * on truncation. Bytes between the logical EOF and allocation end stay zero. */
++static int
++xfs_tmp_reserve(struct xfs_inode *ip, uint64_t size, bool shrink)
++{
++	struct xfs_mount *mp = ip->i_mount;
++	uint32_t old = ip->i_datalen;
++	uint32_t avail = XFS_TMP_SPACE - mp->x_tmpbytes + old;
++	uint32_t want;
++	uint8_t *data;
++
++	if (size > XFS_TMP_SPACE) {
++		return EFBIG;
++	}
++	want = roundup((uint32_t)size, XFS_BLOCKSIZE);
++	if (want > avail) {
++		return ENOSPC;
++	}
++	if (want > old && old * 2 <= avail) {
++		want = MAX(want, old * 2);
++	}
++	if (want == old || (want < old && !shrink)) {
++		return 0;
++	}
++	data = krealloc_data(ip->i_data, old, want, Z_WAITOK | Z_ZERO);
++	if (!data && want) {
++		return ENOMEM;
++	}
++	ip->i_data = data;
++	ip->i_datalen = want;
++	mp->x_tmpbytes = mp->x_tmpbytes - old + want;
++	return 0;
++}
++
++/* x_tmpwrite serializes append, write and truncate. The pager only needs
++ * x_tmplock to access the backing store. Drop it before entering VM, which
++ * can call back into xfs_strategy even on the same thread. */
++static int
++xfs_tmp_resize(vnode_t vp, struct xfs_inode *ip, uint64_t size)
++{
++	struct xfs_mount *mp = ip->i_mount;
++	uint64_t old = ip->i_size;
++	int err;
++
++	if (size == old) {
++		return 0;
++	}
++	lck_mtx_lock(&mp->x_tmplock);
++	if (size > old && (err = xfs_tmp_reserve(ip, size, false))) {
++		lck_mtx_unlock(&mp->x_tmplock);
++		return err;
++	}
++	ip->i_size = size;
++	lck_mtx_unlock(&mp->x_tmplock);
++	err = ubc_setsize_ex(vp, size, 0);
++	if (size < old) {
++		lck_mtx_lock(&mp->x_tmplock);
++		/* Releasing unused capacity is optional. Zero any retained tail. */
++		(void)xfs_tmp_reserve(ip, size, true);
++		if (size < ip->i_datalen) {
++			bzero(ip->i_data + size, ip->i_datalen - size);
++		}
++		lck_mtx_unlock(&mp->x_tmplock);
++	}
++	return err;
++}
++
++static int
++xfs_setattr(struct vnop_setattr_args *ap)
++{
++	struct xfs_inode *ip = vnode_fsnode(ap->a_vp);
++	struct xfs_tmp *tmp = ip->i_tmp;
++	struct vnode_attr *vap = ap->a_vap;
++	if (!tmp) {
++		return EROFS;
++	}
++	if (VATTR_IS_ACTIVE(vap, va_flags) && vap->va_flags) {
++		return ENOTSUP;
++	}
++	if (VATTR_IS_ACTIVE(vap, va_data_size)) {
++		if (vnode_vtype(ap->a_vp) != VREG) {
++			return EINVAL;
++		}
++		lck_mtx_lock(&ip->i_mount->x_tmpwrite);
++		int err = xfs_tmp_resize(ap->a_vp, ip, vap->va_data_size);
++		lck_mtx_unlock(&ip->i_mount->x_tmpwrite);
++		if (err) {
++			return err;
++		}
++	}
++	lck_mtx_lock(&ip->i_mount->x_tmplock);
++	if (VATTR_IS_ACTIVE(vap, va_data_size)) {
++		nanotime(&tmp->mtime);
++		VATTR_SET_SUPPORTED(vap, va_data_size);
++	}
++	if (VATTR_IS_ACTIVE(vap, va_mode)) {
++		ip->i_mode = (ip->i_mode & S_IFMT) | (vap->va_mode & 07777);
++		VATTR_SET_SUPPORTED(vap, va_mode);
++	}
++	if (VATTR_IS_ACTIVE(vap, va_uid)) {
++		ip->i_uid = vap->va_uid;
++		VATTR_SET_SUPPORTED(vap, va_uid);
++	}
++	if (VATTR_IS_ACTIVE(vap, va_gid)) {
++		ip->i_gid = vap->va_gid;
++		VATTR_SET_SUPPORTED(vap, va_gid);
++	}
++	if (VATTR_IS_ACTIVE(vap, va_access_time)) {
++		tmp->atime = vap->va_access_time;
++		VATTR_SET_SUPPORTED(vap, va_access_time);
++	}
++	if (VATTR_IS_ACTIVE(vap, va_modify_time)) {
++		tmp->mtime = vap->va_modify_time;
++		VATTR_SET_SUPPORTED(vap, va_modify_time);
++	}
++	if (VATTR_IS_ACTIVE(vap, va_create_time)) {
++		tmp->birth = vap->va_create_time;
++		VATTR_SET_SUPPORTED(vap, va_create_time);
++	}
++	VATTR_SET_SUPPORTED(vap, va_flags);
++	nanotime(&tmp->ctime);
++	lck_mtx_unlock(&ip->i_mount->x_tmplock);
++	return 0;
++}
++
++static int
++xfs_write(struct vnop_write_args *ap)
++{
++	vnode_t vp = ap->a_vp;
++	struct xfs_inode *ip = vnode_fsnode(vp);
++	struct xfs_mount *mp = ip->i_mount;
++	uio_t uio = ap->a_uio;
++	off_t old, off, end, actual;
++	int err, flags = ap->a_ioflag | IO_SYNC | IO_NODIRECT;
++
++	if (!ip->i_tmp) {
++		return EROFS;
++	}
++	if (vnode_vtype(vp) != VREG) {
++		return EISDIR;
++	}
++	if (!uio_resid(uio)) {
++		return 0;
++	}
++	lck_mtx_lock(&mp->x_tmpwrite);
++	old = ip->i_size;
++	if (flags & IO_APPEND) {
++		uio->uio_offset = old;
++	}
++	off = uio_offset(uio);
++	if (off < 0 || off > XFS_TMP_SPACE || uio_resid(uio) > XFS_TMP_SPACE - off) {
++		err = off < 0 ? EINVAL : EFBIG;
++		goto out;
++	}
++	end = MAX(old, off + uio_resid(uio));
++	err = xfs_tmp_resize(vp, ip, end);
++	if (err) {
++		goto out;
++	}
++	if (off > old) {
++		flags |= IO_HEADZEROFILL;
++	}
++	/* Use the same UBC pages as MAP_SHARED and page the data out to RAM. */
++	err = cluster_write(vp, uio, old, end, old, 0, flags);
++	actual = uio_offset(uio);
++	if (end > old && actual < end) {
++		(void)xfs_tmp_resize(vp, ip, actual > off ? MAX(old, actual) : old);
++	}
++	if (actual > off) {
++		lck_mtx_lock(&mp->x_tmplock);
++		nanotime(&ip->i_tmp->mtime);
++		ip->i_tmp->ctime = ip->i_tmp->mtime;
++		lck_mtx_unlock(&mp->x_tmplock);
++	}
++out:
++	lck_mtx_unlock(&mp->x_tmpwrite);
++	return err;
++}
++
++/* Keep offsets stable across deletes. A new or moved entry always receives
++ * a higher cookie than the previous last entry, even if it was removed. */
++static int
++xfs_tmp_readdir(struct xfs_inode *dir, struct vnop_readdir_args *ap)
++{
++	struct xfs_inode *ip;
++	struct xfs_tmp *tmp = dir->i_tmp;
++	uio_t uio = ap->a_uio;
++	int count = 0, err = 0, eof = 1;
++	if (uio_offset(uio) < 0) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&dir->i_mount->x_tmplock);
++	ip = tmp->first;
++	for (int i = 0; i < 2 || ip; i++) {
++		struct dirent d = {0};
++		const char *name;
++		off_t cookie;
++		if (i < 2) {
++			name = i ? ".." : ".";
++			cookie = i ? XFS_DIRSIZ(1) : 0;
++			d.d_ino = !i ? dir->i_ino : (tmp->parent ? tmp->parent->i_ino : dir->i_mount->x_rootino);
++			d.d_type = DT_DIR;
++		} else {
++			name = ip->i_tmp->name;
++			cookie = ip->i_tmp->cookie;
++			d.d_ino = ip->i_ino;
++			d.d_type = IFTODT(ip->i_mode);
++			ip = ip->i_tmp->next;
++		}
++		if (cookie < uio_offset(uio)) {
++			continue;
++		}
++		d.d_namlen = (uint8_t)strlen(name);
++		d.d_reclen = XFS_DIRSIZ(d.d_namlen);
++		if (uio_resid(uio) < d.d_reclen) {
++			eof = 0;
++			break;
++		}
++		strlcpy(d.d_name, name, sizeof(d.d_name));
++		uio->uio_offset = cookie;
++		/* A user buffer may fault on another /tmp vnode. Revalidate the
++		 * cursor after dropping the lock and resume by cookie on changes. */
++		uint32_t generation = dir->i_gen;
++		lck_mtx_unlock(&dir->i_mount->x_tmplock);
++		err = uiomove((caddr_t)&d, d.d_reclen, uio);
++		lck_mtx_lock(&dir->i_mount->x_tmplock);
++		if (generation != dir->i_gen) {
++			ip = tmp->first;
++		}
++		if (err) {
++			eof = 0;
++			break;
++		}
++		count++;
++	}
++	nanotime(&tmp->atime);
++	lck_mtx_unlock(&dir->i_mount->x_tmplock);
++	if (ap->a_eofflag) {
++		*ap->a_eofflag = eof;
++	}
++	if (ap->a_numdirent) {
++		*ap->a_numdirent = count;
++	}
++	return err;
++}
++
+ /* ------------------------------------------------------------------------ */
+ /* lookup                                                                   */
+ /* ------------------------------------------------------------------------ */
+@@ -76,7 +705,10 @@ xfs_lookup(struct vnop_lookup_args *ap)
+ 		return ENAMETOOLONG;
+ 	}
+ 
+-	if (cnp->cn_nameiop != LOOKUP) {
++	if (dip->i_tmp) {
++		return xfs_tmp_lookup(dip, cnp, vpp);
++	}
++	if ((cnp->cn_flags & ISLASTCN) && cnp->cn_nameiop != LOOKUP) {
+ 		return EROFS;           /* read-only filesystem */
+ 	}
+ 
+@@ -112,13 +744,17 @@ xfs_getattr(struct vnop_getattr_args *ap)
+ 	struct xfs_inode *ip = (struct xfs_inode *)vnode_fsnode(vp);
+ 	struct vnode_attr *vap = ap->a_vap;
+ 	uint64_t allocated = 0;
++	if (ip->i_tmp) {
++		lck_mtx_lock(&ip->i_mount->x_tmplock);
++		allocated = ip->i_datalen;
++	}
+ 	for (uint32_t i = 0; i < ip->i_nextents; i++) {
+ 		allocated += (uint64_t)ip->i_extents[i].xe_blockcount * XFS_BLOCKSIZE;
+ 	}
+ 
+ 	VATTR_RETURN(vap, va_type, vp->v_type);
+ 	VATTR_RETURN(vap, va_mode, ip->i_mode);
+-	VATTR_RETURN(vap, va_nlink, ip->i_nlink ? ip->i_nlink : 1);
++	VATTR_RETURN(vap, va_nlink, ip->i_nlink);
+ 	VATTR_RETURN(vap, va_uid, ip->i_uid);
+ 	VATTR_RETURN(vap, va_gid, ip->i_gid);
+ 	VATTR_RETURN(vap, va_fileid, ip->i_ino);
+@@ -128,13 +764,22 @@ xfs_getattr(struct vnop_getattr_args *ap)
+ 	VATTR_RETURN(vap, va_total_alloc, allocated);
+ 	VATTR_RETURN(vap, va_iosize, vp->v_mount->mnt_vfsstat.f_iosize);
+ 
+-	vap->va_access_time.tv_sec = ip->i_mtime;
++	if (ip->i_tmp) {
++		VATTR_RETURN(vap, va_flags, 0);
++		VATTR_RETURN(vap, va_access_time, ip->i_tmp->atime);
++		VATTR_RETURN(vap, va_modify_time, ip->i_tmp->mtime);
++		VATTR_RETURN(vap, va_change_time, ip->i_tmp->ctime);
++		VATTR_RETURN(vap, va_create_time, ip->i_tmp->birth);
++		lck_mtx_unlock(&ip->i_mount->x_tmplock);
++		return 0;
++	}
++	vap->va_access_time.tv_sec = ip->i_atime;
+ 	vap->va_access_time.tv_nsec = 0;
+ 	VATTR_SET_SUPPORTED(vap, va_access_time);
+ 	vap->va_modify_time.tv_sec = ip->i_mtime;
+ 	vap->va_modify_time.tv_nsec = 0;
+ 	VATTR_SET_SUPPORTED(vap, va_modify_time);
+-	vap->va_change_time.tv_sec = ip->i_atime;
++	vap->va_change_time.tv_sec = ip->i_ctime;
+ 	vap->va_change_time.tv_nsec = 0;
+ 	VATTR_SET_SUPPORTED(vap, va_change_time);
+ 	vap->va_create_time.tv_sec = ip->i_atime;
+@@ -157,6 +802,16 @@ xfs_read(struct vnop_read_args *ap)
+ 	if (vp->v_type != VREG) {
+ 		return EISDIR;
+ 	}
++	if (ip->i_tmp) {
++		struct xfs_mount *mp = ip->i_mount;
++		lck_mtx_lock(&mp->x_tmpwrite);
++		int err = cluster_read(vp, ap->a_uio, ip->i_size, ap->a_ioflag | IO_NODIRECT);
++		lck_mtx_unlock(&mp->x_tmpwrite);
++		lck_mtx_lock(&mp->x_tmplock);
++		nanotime(&ip->i_tmp->atime);
++		lck_mtx_unlock(&mp->x_tmplock);
++		return err;
++	}
+ 	return cluster_read(vp, ap->a_uio, ip->i_size, ap->a_ioflag);
+ }
+ 
+@@ -187,7 +842,7 @@ xfs_readdir(struct vnop_readdir_args *ap)
+ 	struct xfs_inode *ip = (struct xfs_inode *)vnode_fsnode(vp);
+ 	struct dirent dirent;
+ 	off_t pos, startpos;
+-	uint32_t index;
++	struct xfs_dir_cursor cursor = {0};
+ 	int err = 0;
+ 	int numdirent = 0;
+ 
+@@ -198,12 +853,13 @@ xfs_readdir(struct vnop_readdir_args *ap)
+ 		return ENOTDIR;
+ 	}
+ 
+-	uio->uio_offset = ap->a_uio->uio_offset;
++	if (ip->i_tmp) {
++		return xfs_tmp_readdir(ip, ap);
++	}
+ 
+ 	startpos = uio->uio_offset;
+ 	/* Snapshot the byte offset into an entry ordinal in this pass. */
+ 	pos = 0;
+-	index = 0;
+ 
+ 	while (uio_resid(uio) > 0) {
+ 		xfs_ino_t ino;
+@@ -212,7 +868,7 @@ xfs_readdir(struct vnop_readdir_args *ap)
+ 		size_t namelen = 0;
+ 		int reclen;
+ 
+-		err = xfs_dir_read(ip, index, &ino, &ftype, name, &namelen);
++		err = xfs_dir_next(ip, &cursor, &ino, &ftype, name, &namelen);
+ 		if (err) {
+ 			if (err == ENOENT) {
+ 				err = 0;
+@@ -241,9 +897,9 @@ xfs_readdir(struct vnop_readdir_args *ap)
+ 			numdirent++;
+ 		}
+ 		pos += reclen;
+-		index++;
+ 	}
+ 
++	xfs_dir_end(&cursor);
+ 	uio->uio_offset = pos;
+ 	if (ap->a_eofflag) {
+ 		*ap->a_eofflag = 0;
+@@ -275,6 +931,25 @@ xfs_blockmap(struct vnop_blockmap_args *ap)
+ 	if (vp->v_type != VREG) {
+ 		return ENOTSUP;
+ 	}
++	if (ip->i_tmp) {
++		/* RAM block numbers are local to this vnode, never device sectors. */
++		if (ap->a_foffset < 0 || ap->a_foffset >= XFS_TMP_SPACE) {
++			return EINVAL;
++		}
++		if (ap->a_bpn) {
++			*ap->a_bpn = ap->a_foffset / DEV_BSIZE;
++		}
++		if (ap->a_run) {
++			*ap->a_run = ap->a_size;
++		}
++		if (ap->a_poff) {
++			*(int *)ap->a_poff = 0;
++		}
++		return 0;
++	}
++	if (ap->a_flags & VNODE_WRITE) {
++		return EROFS;
++	}
+ 	if (ap->a_foffset >= ip->i_size) {
+ 		return E2BIG;
+ 	}
+@@ -309,15 +984,48 @@ xfs_blockmap(struct vnop_blockmap_args *ap)
+ int
+ xfs_strategy(struct vnop_strategy_args *ap)
+ {
+-	struct vnode *dvp;
++	buf_t bp = ap->a_bp;
++	vnode_t vp = buf_vnode(bp);
++	struct xfs_inode *ip = vnode_fsnode(vp);
++	bool read = buf_flags(bp) & B_READ;
+ 	int err;
+ 
+-	dvp = vfs_devvp(buf_vnode(ap->a_bp)->v_mount);
+-	if (dvp == NULL) {
+-		return EIO;
++	if (ip->i_tmp) {
++		uint64_t off = (uint64_t)buf_blkno(bp) * DEV_BSIZE;
++		uint32_t len = buf_count(bp);
++		caddr_t addr;
++		err = buf_map(bp, &addr);
++		if (!err) {
++			lck_mtx_lock(&ip->i_mount->x_tmplock);
++			/* A concurrent truncate can shorten a pending request. */
++			uint32_t n = off < ip->i_size ? MIN(len, ip->i_size - off) : 0;
++			if (read) {
++				if (n) {
++					memcpy(addr, ip->i_data + off, n);
++				}
++				if (n < len) {
++					bzero(addr + n, len - n);
++				}
++			} else if (n) {
++				memcpy(ip->i_data + off, addr, n);
++			}
++			lck_mtx_unlock(&ip->i_mount->x_tmplock);
++			buf_unmap(bp);
++		}
++	} else {
++		vnode_t dvp = read ? vfs_devvp(vp->v_mount) : NULL;
++		if (dvp) {
++			err = buf_strategy(dvp, ap);
++			vnode_put(dvp);
++			return err;
++		}
++		err = read ? EIO : EROFS;
++	}
++	if (err) {
++		buf_seterror(bp, err);
+ 	}
+-	err = buf_strategy(dvp, ap);
+-	vnode_put(dvp);
++	buf_setresid(bp, err ? buf_count(bp) : 0);
++	buf_biodone(bp);
+ 	return err;
+ }
+ 
+@@ -327,6 +1035,10 @@ xfs_mmap_check(struct vnop_mmap_check_args *ap)
+ 	if (vnode_vtype(ap->a_vp) != VREG) {
+ 		return EINVAL;
+ 	}
++	struct xfs_inode *ip = vnode_fsnode(ap->a_vp);
++	if (ip->i_tmp) {
++		return 0;
++	}
+ 	/* kern_mman strips PROT_WRITE for private copy-on-write mappings. */
+ 	return (ap->a_flags & PROT_WRITE) ? EROFS : 0;
+ }
+@@ -338,7 +1050,33 @@ xfs_pagein(struct vnop_pagein_args *ap)
+ 	struct xfs_inode *ip = (struct xfs_inode *)vnode_fsnode(vp);
+ 
+ 	return cluster_pagein(vp, ap->a_pl, ap->a_pl_offset, ap->a_f_offset,
+-	    ap->a_size, (off_t)ip->i_size, ap->a_flags);
++	    ap->a_size, ip->i_tmp ? ubc_getsize(vp) : (off_t)ip->i_size, ap->a_flags);
++}
++
++static int
++xfs_pageout(struct vnop_pageout_args *ap)
++{
++	vnode_t vp = ap->a_vp;
++	struct xfs_inode *ip = vnode_fsnode(vp);
++	if (!ip->i_tmp) {
++		return err_pageout(ap);
++	}
++	return cluster_pageout(vp, ap->a_pl, ap->a_pl_offset, ap->a_f_offset,
++	    ap->a_size, ubc_getsize(vp), ap->a_flags);
++}
++
++static int
++xfs_fsync(struct vnop_fsync_args *ap)
++{
++	vnode_t vp = ap->a_vp;
++	struct xfs_inode *ip = vnode_fsnode(vp);
++	if (ip->i_tmp && vnode_vtype(vp) == VREG) {
++		off_t size = ubc_getsize(vp);
++		if (size) {
++			return ubc_msync(vp, 0, size, NULL, UBC_PUSHDIRTY | UBC_SYNC);
++		}
++	}
++	return 0;
+ }
+ 
+ /* ------------------------------------------------------------------------ */
+@@ -346,8 +1084,12 @@ xfs_pagein(struct vnop_pagein_args *ap)
+ /* ------------------------------------------------------------------------ */
+ 
+ int
+-xfs_open(__unused struct vnop_open_args *ap)
++xfs_open(struct vnop_open_args *ap)
+ {
++	struct xfs_inode *ip = vnode_fsnode(ap->a_vp);
++	if (!ip->i_tmp && (ap->a_mode & FWRITE)) {
++		return EROFS;
++	}
+ 	return 0;
+ }
+ 
+@@ -358,8 +1100,12 @@ xfs_close(__unused struct vnop_close_args *ap)
+ }
+ 
+ int
+-xfs_access(__unused struct vnop_access_args *ap)
++xfs_access(struct vnop_access_args *ap)
+ {
++	struct xfs_inode *ip = vnode_fsnode(ap->a_vp);
++	if (!ip->i_tmp && (ap->a_action & KAUTH_VNODE_WRITE_RIGHTS)) {
++		return EROFS;
++	}
+ 	return 0;
+ }
+ 
+@@ -377,7 +1123,9 @@ xfs_reclaim(struct vnop_reclaim_args *ap)
+ 
+ 	if (ip) {
+ 		vnode_clearfsnode(vp);
++		lck_mtx_lock(&ip->i_mount->x_ihashlock);
+ 		ip->i_vnode = NULL;
++		lck_mtx_unlock(&ip->i_mount->x_ihashlock);
+ 		xfs_iput(ip);
+ 	}
+ 	return 0;
+@@ -421,26 +1169,27 @@ int (**xfs_vnodeop_p)(void *);
+ const struct vnodeopv_entry_desc xfs_vnodeop_entries[] = {
+ 	{ .opve_op = &vnop_default_desc, .opve_impl = (VOPFUNC) vn_default_error },
+ 	{ .opve_op = &vnop_lookup_desc, .opve_impl = (VOPFUNC) xfs_lookup },
+-	{ .opve_op = &vnop_create_desc, .opve_impl = (VOPFUNC) err_create },
++	{ .opve_op = &vnop_create_desc, .opve_impl = (VOPFUNC) xfs_create },
+ 	{ .opve_op = &vnop_open_desc, .opve_impl = (VOPFUNC) xfs_open },
+-	{ .opve_op = &vnop_mknod_desc, .opve_impl = (VOPFUNC) err_mknod },
++	{ .opve_op = &vnop_mknod_desc, .opve_impl = (VOPFUNC) xfs_mknod },
+ 	{ .opve_op = &vnop_close_desc, .opve_impl = (VOPFUNC) xfs_close },
+ 	{ .opve_op = &vnop_access_desc, .opve_impl = (VOPFUNC) xfs_access },
+ 	{ .opve_op = &vnop_getattr_desc, .opve_impl = (VOPFUNC) xfs_getattr },
+-	{ .opve_op = &vnop_setattr_desc, .opve_impl = (VOPFUNC) err_setattr },
++	{ .opve_op = &vnop_setattr_desc, .opve_impl = (VOPFUNC) xfs_setattr },
+ 	{ .opve_op = &vnop_read_desc, .opve_impl = (VOPFUNC) xfs_read },
+-	{ .opve_op = &vnop_write_desc, .opve_impl = (VOPFUNC) err_write },
++	{ .opve_op = &vnop_write_desc, .opve_impl = (VOPFUNC) xfs_write },
+ 	{ .opve_op = &vnop_ioctl_desc, .opve_impl = (VOPFUNC) err_ioctl },
+ 	{ .opve_op = &vnop_select_desc, .opve_impl = (VOPFUNC) err_select },
+ 	{ .opve_op = &vnop_mmap_check_desc, .opve_impl = (VOPFUNC) xfs_mmap_check },
+ 	{ .opve_op = &vnop_mmap_desc, .opve_impl = (VOPFUNC) nop_mmap },
+-	{ .opve_op = &vnop_fsync_desc, .opve_impl = (VOPFUNC) nop_fsync },
+-	{ .opve_op = &vnop_remove_desc, .opve_impl = (VOPFUNC) err_remove },
++	{ .opve_op = &vnop_fsync_desc, .opve_impl = (VOPFUNC) xfs_fsync },
++	{ .opve_op = &vnop_remove_desc, .opve_impl = (VOPFUNC) xfs_remove },
+ 	{ .opve_op = &vnop_link_desc, .opve_impl = (VOPFUNC) err_link },
+-	{ .opve_op = &vnop_rename_desc, .opve_impl = (VOPFUNC) err_rename },
+-	{ .opve_op = &vnop_mkdir_desc, .opve_impl = (VOPFUNC) err_mkdir },
+-	{ .opve_op = &vnop_rmdir_desc, .opve_impl = (VOPFUNC) err_rmdir },
+-	{ .opve_op = &vnop_symlink_desc, .opve_impl = (VOPFUNC) err_symlink },
++	{ .opve_op = &vnop_renamex_desc, .opve_impl = (VOPFUNC) xfs_renamex },
++	{ .opve_op = &vnop_rename_desc, .opve_impl = (VOPFUNC) xfs_rename },
++	{ .opve_op = &vnop_mkdir_desc, .opve_impl = (VOPFUNC) xfs_mkdir },
++	{ .opve_op = &vnop_rmdir_desc, .opve_impl = (VOPFUNC) xfs_rmdir },
++	{ .opve_op = &vnop_symlink_desc, .opve_impl = (VOPFUNC) xfs_symlink },
+ 	{ .opve_op = &vnop_readdir_desc, .opve_impl = (VOPFUNC) xfs_readdir },
+ 	{ .opve_op = &vnop_readlink_desc, .opve_impl = (VOPFUNC) xfs_readlink },
+ 	{ .opve_op = &vnop_inactive_desc, .opve_impl = (VOPFUNC) xfs_inactive },
+@@ -450,7 +1199,7 @@ const struct vnodeopv_entry_desc xfs_vnodeop_entries[] = {
+ 	{ .opve_op = &vnop_advlock_desc, .opve_impl = (VOPFUNC) err_advlock },
+ 	{ .opve_op = &vnop_bwrite_desc, .opve_impl = (VOPFUNC) err_bwrite },
+ 	{ .opve_op = &vnop_pagein_desc, .opve_impl = (VOPFUNC) xfs_pagein },
+-	{ .opve_op = &vnop_pageout_desc, .opve_impl = (VOPFUNC) err_pageout },
++	{ .opve_op = &vnop_pageout_desc, .opve_impl = (VOPFUNC) xfs_pageout },
+ 	{ .opve_op = &vnop_copyfile_desc, .opve_impl = (VOPFUNC) err_copyfile },
+ 	{ .opve_op = &vnop_blktooff_desc, .opve_impl = (VOPFUNC) err_blktooff },
+ 	{ .opve_op = &vnop_offtoblk_desc, .opve_impl = (VOPFUNC) err_offtoblk },

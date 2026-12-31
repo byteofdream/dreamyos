@@ -1,0 +1,147 @@
+diff --git a/bsd/dev/i386/km.c b/bsd/dev/i386/km.c
+index 811c912..1b94a91 100644
+--- a/bsd/dev/i386/km.c
++++ b/bsd/dev/i386/km.c
+@@ -45,6 +45,7 @@
+ #include <sys/msgbuf.h>
+ #include <sys/time.h>
+ #include <dev/kmreg_com.h>
++#include <console/video_console.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/i386/boot.h>
+ 
+@@ -201,6 +202,68 @@ kmwrite(dev_t dev, struct uio *uio, int ioflag)
+ 	return ret;
+ }
+ 
++/* dreamyOS console ioctls, shared with bsd/dev/i386/km.c. */
++#ifndef DREAMY_DISPLAY_H
++#define DREAMY_DISPLAY_H
++struct dreamy_screen { unsigned width, height; };
++struct dreamy_frame { unsigned long pixels; unsigned width, height; };
++struct dreamy_mouse { int x, y; unsigned buttons, seen; };
++#define DREAMY_MOUSE  0x40104404u
++#define DREAMY_SCREEN 0x40084401u
++#define DREAMY_BLIT   0x80104402u
++#define DREAMY_TEXT   0x20004403u
++#endif
++
++extern struct vc_info vinfo;
++extern int prism_mouse_state(int *, int *, unsigned int *);
++
++/* Only the root console may present full XRGB8888 frames. Never expose
++ * physical addresses or map any kernel pages into the compositor. */
++static int
++dreamy_display(u_long cmd, caddr_t data, proc_t p)
++{
++	if (proc_suser(p)) {
++		return EPERM;
++	}
++	if (cmd == DREAMY_MOUSE) {
++		struct dreamy_mouse *mouse = (void *)data;
++		mouse->seen = prism_mouse_state(&mouse->x, &mouse->y, &mouse->buttons);
++		return 0;
++	}
++	if (cmd == DREAMY_TEXT) {
++		vc_live_output = TRUE;
++		return 0;
++	}
++	if (!vinfo.v_baseaddr || vinfo.v_depth != 32 || !vinfo.v_width ||
++	    !vinfo.v_height || vinfo.v_width > vinfo.v_rowbytes / 4) {
++		return ENODEV;
++	}
++	if (cmd == DREAMY_SCREEN) {
++		struct dreamy_screen *screen = (void *)data;
++		screen->width = vinfo.v_width;
++		screen->height = vinfo.v_height;
++		return 0;
++	}
++	const struct dreamy_frame *frame = (void *)data;
++	if (frame->width != vinfo.v_width || frame->height != vinfo.v_height) {
++		return EINVAL;
++	}
++	unsigned long stride = frame->width * 4UL;
++	if (frame->pixels > ~0UL - stride * frame->height) {
++		return EINVAL;
++	}
++	vc_live_output = FALSE;
++	for (unsigned y = 0; y < frame->height; ++y) {
++		int error = copyin(frame->pixels + y * stride,
++		    (void *)(vinfo.v_baseaddr + y * (unsigned long)vinfo.v_rowbytes), stride);
++		if (error) {
++			vc_live_output = TRUE;
++			return error;
++		}
++	}
++	return 0;
++}
++
+ int
+ kmioctl(dev_t dev, u_long cmd, caddr_t data, int flag, proc_t p)
+ {
+@@ -208,6 +271,9 @@ kmioctl(dev_t dev, u_long cmd, caddr_t data, int flag, proc_t p)
+ 	struct tty *tp = km_tty[minor(dev)];
+ 	struct winsize *wp;
+ 
++	if (cmd == DREAMY_SCREEN || cmd == DREAMY_BLIT || cmd == DREAMY_MOUSE || cmd == DREAMY_TEXT) {
++		return dreamy_display(cmd, data, p);
++	}
+ 	tty_lock(tp);
+ 
+ 	switch (cmd) {
+diff --git a/osfmk/i386/pcb_native.c b/osfmk/i386/pcb_native.c
+index 1e33fae..fbedded 100644
+--- a/osfmk/i386/pcb_native.c
++++ b/osfmk/i386/pcb_native.c
+@@ -579,6 +579,9 @@ act_machine_switch_pcb(thread_t old, thread_t new)
+ 
+ 	if (is_saved_state64(pcb->iss)) {
+ 		cdp->cpu_task_map = new->map->pmap->pm_task_map;
++		/* The dreamyOS x86-64 musl ABI uses FS with the same per-thread
++		 * user address as Darwin GS. set_fs above cleared the base. */
++		wrmsr64(MSR_IA32_FS_BASE, pcb->cthread_self);
+ 
+ 		/*
+ 		 * Enable the 64-bit user code segment, USER64_CS.
+@@ -913,6 +916,7 @@ machine_thread_set_tsd_base(
+ 
+ 			mp_disable_preemption();
+ 			cdp = current_cpu_datap();
++			wrmsr64(MSR_IA32_FS_BASE, tsd_base);
+ 			if ((cdp->cpu_uber.cu_user_gs_base != pcb->cthread_self) ||
+ 			    (pcb->cthread_self != rdmsr64(MSR_IA32_KERNEL_GS_BASE))) {
+ 				wrmsr64(MSR_IA32_KERNEL_GS_BASE, tsd_base);
+diff --git a/osfmk/i386/tsc.c b/osfmk/i386/tsc.c
+index 719af38..2490077 100644
+--- a/osfmk/i386/tsc.c
++++ b/osfmk/i386/tsc.c
+@@ -146,17 +146,24 @@ tsc_init(void)
+ 		    cpuid_vmm_info()->cpuid_vmm_tsc_frequency,
+ 		    cpuid_vmm_info()->cpuid_vmm_bus_frequency);
+ 
+-		if (cpuid_vmm_info()->cpuid_vmm_tsc_frequency &&
+-		    cpuid_vmm_info()->cpuid_vmm_bus_frequency) {
+-			busFreq = (uint64_t)cpuid_vmm_info()->cpuid_vmm_bus_frequency * kilo;
++		/* TCG lacks CPUID.15 and the KVM timing leaves. */
++		uint64_t vmm_tsc = (uint64_t)cpuid_vmm_info()->cpuid_vmm_tsc_frequency * kilo;
++		uint64_t vmm_bus = (uint64_t)cpuid_vmm_info()->cpuid_vmm_bus_frequency * kilo;
++		if ((!vmm_tsc || !vmm_bus) && !cpuid_info()->cpuid_tsc_leaf.numerator) {
++			vmm_tsc = EFI_get_frequency("TSCFrequency");
++			vmm_bus = Giga;
++		}
++		if (vmm_tsc &&
++		    vmm_bus) {
++			busFreq = vmm_bus;
+ 			busFCvtt2n = ((1 * Giga) << 32) / busFreq;
+ 			busFCvtn2t = 0xFFFFFFFFFFFFFFFFULL / busFCvtt2n;
+ 
+-			tscFreq = (uint64_t)cpuid_vmm_info()->cpuid_vmm_tsc_frequency * kilo;
++			tscFreq = vmm_tsc;
+ 			tscFCvtt2n = ((1 * Giga) << 32) / tscFreq;
+ 			tscFCvtn2t = 0xFFFFFFFFFFFFFFFFULL / tscFCvtt2n;
+ 
+-			tscGranularity = tscFreq / busFreq;
++			tscGranularity = tscFreq > busFreq ? tscFreq / busFreq : 1;
+ 
+ 			bus2tsc = tmrCvt(busFCvtt2n, tscFCvtn2t);
+ 

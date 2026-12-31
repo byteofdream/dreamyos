@@ -1,0 +1,96 @@
+--- a/osfmk/i386/prism_xhci.c
++++ b/osfmk/i386/prism_xhci.c
+@@ -2674,6 +2674,24 @@
+ }
+ 
+ static void
++xhci_emit_key(uint8_t usage, uint8_t mod, int shift, int caps)
++{
++	if (usage >= 0x4f && usage <= 0x52) {
++		cons_cinput(0x1b);
++		cons_cinput('[');
++		cons_cinput("CDBA"[usage - 0x4f]);
++		return;
++	}
++	int ch = xhci_hid_ascii(usage, shift, caps);
++	if ((mod & 0x11) && usage >= 0x04 && usage <= 0x1d) {
++		ch = usage - 0x04 + 1;
++	}
++	if (ch >= 0) {
++		cons_cinput((char)ch);
++	}
++}
++
++static void
+ xhci_hid_report(xhci_dev_t *d, const uint8_t *rep, uint32_t len,
+     uint32_t tick)
+ {
+@@ -2693,15 +2711,10 @@
+ 		}
+ 		d->last_tick = tick;
+ 		for (i = 0; i < 6; i++) {
+-			int ch;
+-
+ 			if (!rep[2 + i] || rep[2 + i] == 0x39) {
+ 				continue;
+ 			}
+-			ch = xhci_hid_ascii(rep[2 + i], shift, d->caps);
+-			if (ch >= 0) {
+-				cons_cinput((char)ch);
+-			}
++			xhci_emit_key(rep[2 + i], mod, shift, d->caps);
+ 		}
+ 		return;
+ 	}
+@@ -2728,7 +2741,6 @@
+ 
+ 	for (i = 0; i < 6; i++) {
+ 		uint8_t usage = rep[2 + i];
+-		int ch;
+ 
+ 		if (!usage || usage == 0x39) {
+ 			continue;
+@@ -2736,10 +2748,7 @@
+ 		if (xhci_hid_has_key(d->prev, usage)) {
+ 			continue;       /* still held */
+ 		}
+-		ch = xhci_hid_ascii(usage, shift, d->caps);
+-		if (ch >= 0) {
+-			cons_cinput((char)ch);
+-		}
++		xhci_emit_key(usage, mod, shift, d->caps);
+ 	}
+ 
+ 	if (len >= 8) {
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -1191,8 +1191,15 @@
+ 	int signum = uap->sig;
+ 	struct uthread *uth;
+ 
+-	target_act = (thread_t)port_name_to_thread(uap->thread_port,
+-	    PORT_INTRANS_OPTIONS_NONE);
++	/* musl addresses a pthread by its 30-bit TID. Look up only in
++	 * the calling task and retain the usual uthread signal checks. */
++	if (((uint32_t)uap->thread_port & 0xc0000000u) == 0x80000000u) {
++		uint32_t tid = (uint32_t)uap->thread_port & 0x3fffffffu;
++		target_act = tid ? task_findtid(current_task(), tid) : THREAD_NULL;
++	} else {
++		target_act = (thread_t)port_name_to_thread(uap->thread_port,
++		    PORT_INTRANS_OPTIONS_NONE);
++	}
+ 
+ 	if (target_act == THREAD_NULL) {
+ 		return ESRCH;
+@@ -1215,6 +1222,11 @@
+ 	}
+ 
+ 	if (signum) {
++		/* PSIG_THREAD skips the process knote. A signalfd backed by
++		 * EVFILT_SIGNAL must see blocked pthread signals as well. */
++		if (((uint32_t)uap->thread_port & 0xc0000000u) == 0x80000000u) {
++			proc_knote(current_proc(), NOTE_SIGNAL | signum);
++		}
+ 		psignal_uthread(target_act, signum);
+ 	}
+ out:

@@ -1,0 +1,28 @@
+#!/bin/bash
+# Stand-in for Apple's closed-source iig (DriverKit interface generator).
+# The macOS SDK ships the already-generated headers in DriverKit.framework,
+# so we hand those out instead of generating them.
+SDK="${XNU_SDK_PATH:?XNU_SDK_PATH not set}"
+X="${XNU_SRC:-$XNUDEPS/../xnu-src}"
+H="$SDK/System/Library/Frameworks/Kernel.framework/Headers/DriverKit"
+def=""; hdr=""; impl=""
+while [ $# -gt 0 ]; do case "$1" in
+  --def) def="$2"; shift 2;;
+  --header) hdr="$2"; shift 2;;
+  --impl) impl="$2"; shift 2;;
+  --) break;;
+  *) shift;;
+esac; done
+name="$(basename "$def" .iig)"
+src=""
+for c in "$H/$name.h" "$H/IOKitUser/$name.h"; do [ -f "$c" ] && { src="$c"; break; }; done
+if [ -z "$src" ]; then
+  src="$(find "$H" -name "$name.h" 2>/dev/null | head -1)"
+fi
+if [ -z "$src" ] || [ ! -f "$src" ]; then echo "iig shim: no pre-generated header for $name" >&2; exit 1; fi
+cp "$src" "$hdr"
+if [ -f "${XNUDEPS:-/nonexistent}/iig-impl/$name.iig.cpp" ]; then
+  cp "${XNUDEPS}/iig-impl/$name.iig.cpp" "$impl"
+else
+  echo "/* $name: no DriverKit implementation generated (iig shim) */" > "$impl"
+fi

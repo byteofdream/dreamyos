@@ -1,0 +1,64 @@
+# Local images, package caches, sysroots, tests and compiler output
+/BUILD/
+/xnu-src/
+
+# Toolchains, SDKs and host-tool sources fetched by deps/setup.sh
+/deps/*.tar.xz
+/deps/toolchain/
+/deps/llvm14/
+/deps/sdk/
+/deps/src/
+/deps/build/
+/deps/host/share/
+/deps/host/include/
+/deps/host/lib/
+/deps/host/libexec/
+
+# Installed host executables and machine-local links. Keep the shell shims.
+/deps/host/bin/as
+/deps/host/bin/bison
+/deps/host/bin/codesign_allocate
+/deps/host/bin/csh
+/deps/host/bin/ctf_insert
+/deps/host/bin/dsymutil
+/deps/host/bin/flex
+/deps/host/bin/gm4
+/deps/host/bin/install_name_tool
+/deps/host/bin/ld
+/deps/host/bin/ld64
+/deps/host/bin/libtool
+/deps/host/bin/lipo
+/deps/host/bin/mig
+/deps/host/bin/migcom
+/deps/host/bin/nm
+/deps/host/bin/nmedit
+/deps/host/bin/otool
+/deps/host/bin/strip
+/deps/host/bin/tcsh
+/deps/host/bin/unifdef
+
+# Optional local build directories
+/ports/src/
+/ports/build/out/
+/xnu-loader/build/
+/xnu-loader/cmake-build-*/
+/xnu-loader/result
+/xnu-loader/result-*
+
+# Python and editor state
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+.stratum/
+.idea/
+.vscode/
+*.code-workspace
+*~
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

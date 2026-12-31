@@ -1,0 +1,3 @@
+PS1='$USER@dreamyOS $PWD $ '
+clear() { printf '\033[2J'; }
+printf 'dreamyOS  |  XNU x86_64\nGNU Coreutils 9.5  -  Try ls /bin or uname -a\n\n'

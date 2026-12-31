@@ -1,0 +1,118 @@
+diff --git a/bsd/pthread/pthread_stub.c b/bsd/pthread/pthread_stub.c
+--- a/bsd/pthread/pthread_stub.c
++++ b/bsd/pthread/pthread_stub.c
+@@ -1,20 +1,15 @@
+ /*
+- * pthread_stub.c - a do-nothing pthread function table for a kernel that is
+- * booted without the pthread kext (com.apple.kec.pthread).
+- *
+- * bsd_init() calls pthread_init() (bsd/pthread/pthread_shims.c), which panics
+- * if the pthread kext has not registered its function table:
+- *
+- *	panic: pthread kernel extension not loaded (function table is NULL).
+- *
+- * The kext normally calls pthread_kext_register() when it loads.  For the
+- * kext-free bring-up of this port, register a table whose entry points are
+- * stubs instead: enough for the kernel to finish bsd_init(), and the pthread
+- * syscalls (bsdthread_*, psynch_*) simply report ENOTSUP.
+- *
+- * Nothing here makes user-space threads work; it only removes the kext
+- * dependency from the kernel's own startup path.
++ * Minimal dreamyOS thread ABI for the x86-64 musl port. The kernel has no
++ * Darwin pthread kext. Register the three thread lifecycle calls here and
++ * let musl own its thread descriptors, stacks, TLS and synchronization.
+  */
++#include <i386/eflags.h>
++#include <mach/task.h>
++#include <mach/thread_act.h>
++#include <mach/thread_status.h>
++#include <mach/vm_param.h>
++#include <kern/task.h>
++#include <vm/vm_map.h>
+ #include <kern/kern_types.h>
+ #include <kern/thread.h>
+ #include <sys/param.h>
+@@ -42,9 +37,83 @@
+ 	(void)p;
+ }
+ 
++/* This is not the Darwin pthread_create calling convention. */
++#define DREAMY_THREAD_CREATE 0x44524d59u
++
++static uint32_t
++dreamy_tid(thread_t thread)
++{
++	/* musl reserves zero and the two high bits of a mutex owner word. */
++	return (uint32_t)(1 + (thread_tid(thread) - 1) % 0x3fffffffULL);
++}
++
++static int
++dreamy_thread_selfid(__unused proc_t p, uint64_t *retval)
++{
++	*retval = dreamy_tid(current_thread());
++	return 0;
++}
++
++static int
++dreamy_thread_create(proc_t p, user_addr_t func, user_addr_t arg,
++    user_addr_t stack, user_addr_t pthread, uint32_t flags, user_addr_t *retval)
++{
++	task_t task = current_task();
++	vm_map_t map = current_map();
++	thread_t thread;
++	kern_return_t kr;
++
++	if (flags != DREAMY_THREAD_CREATE || !proc_is64bit(p)) {
++		return ENOTSUP;
++	}
++	if (task == kernel_task || pthread != 0 || (stack & 15)) {
++		return EINVAL;
++	}
++	/* Only accept a user entry point, readable startup argument, and a
++	 * writable initial stack including the x86-64 red zone. Never fetch
++	 * register state or dereference any of these pointers in the kernel. */
++	if (!func || func >= MACH_VM_MAX_ADDRESS || !arg ||
++	    arg > MACH_VM_MAX_ADDRESS - sizeof(uint64_t) ||
++	    stack < 128 || stack > MACH_VM_MAX_ADDRESS ||
++	    !vm_map_check_protection(map, func, func + 1, VM_PROT_EXECUTE) ||
++	    !vm_map_check_protection(map, arg, arg + sizeof(uint64_t), VM_PROT_READ) ||
++	    !vm_map_check_protection(map, stack - 128, stack, VM_PROT_WRITE)) {
++		return EFAULT;
++	}
++
++	/* The assembly trampoline sets TLS before entering C. XNU's regular
++	 * x86_THREAD_STATE64 path fixes the user selectors and sanitizes flags. */
++	x86_thread_state64_t state = {
++		.rip = func, .rsp = stack, .rdi = arg, .rflags = EFL_SET | EFL_USER_SET,
++	};
++	kr = thread_create_running(task, x86_THREAD_STATE64, (thread_state_t)&state,
++	    x86_THREAD_STATE64_COUNT, &thread);
++	if (kr != KERN_SUCCESS) {
++		return kr == KERN_INVALID_ARGUMENT ? EINVAL : EAGAIN;
++	}
++	*retval = dreamy_tid(thread);
++	thread_deallocate(thread);
++	return 0;
++}
++
++static int
++dreamy_thread_terminate(__unused proc_t p, user_addr_t stack, size_t size,
++    uint32_t port, uint32_t sem, int32_t *retval)
++{
++	if (stack || size || port || sem || current_task() == kernel_task) {
++		return EINVAL;
++	}
++	/* XNU completes self-termination on the return-to-user path. */
++	*retval = 0;
++	return thread_terminate(current_thread()) == KERN_SUCCESS ? 0 : ESRCH;
++}
++
+ static const struct pthread_functions_s pthread_functions_stub = {
+ 	.version = PTHREAD_FUNCTIONS_TABLE_VERSION,
+ 
++	.bsdthread_create    = dreamy_thread_create,
++	.bsdthread_terminate = dreamy_thread_terminate,
++	.thread_selfid       = dreamy_thread_selfid,
+ 	.pthread_init        = pthread_stub_init,
+ 	.pth_proc_hashinit   = pthread_stub_proc_hashinit,
+ 	.pth_proc_hashdelete = pthread_stub_proc_hashdelete,

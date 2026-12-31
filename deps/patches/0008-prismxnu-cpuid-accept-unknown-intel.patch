@@ -1,0 +1,56 @@
+Do not panic on Intel CPUs newer than this kernel's cpufamily table.
+
+xnu-8020.101.4's cpuid_set_cpufamily() only knows Intel family-6 models up to
+Ice Lake (0x7E/0x7D/0x9F).  cpuid_set_info() then takes
+
+    panic("Unsupported CPU");
+
+for anything else, which includes every Alder Lake, Raptor Lake, Sapphire
+Rapids, Meteor Lake, ... part, and every non-Intel vendor.
+
+That panic is invisible and indistinguishable from a hang on a machine like
+the one being brought up here.  cpuid_set_info() is reached lazily through
+cpuid_info(), first called from cpuid_cputype() inside cpu_init(), and
+i386_init() only gets to machine_startup() -> kernel_bootstrap() ->
+machine_init() -> efi_init() much later.  So the panic fires before the EFI
+runtime services are mapped and before any video console exists: nothing is
+printed, the screen keeps showing the loader's last line, and even the NVRAM
+panic log cannot be written (runtime services are not available yet).
+
+cpufamily only selects micro-architectural tuning and is reported to user
+space; it does not gate anything that would make newer silicon stop working.
+So instead of refusing to boot, fall back to the newest family in the table
+for models at or above Skylake, and to the pre-Skylake default otherwise.
+Non-Intel vendors still panic, since this tree has no support for them at all.
+
+The loader additionally reports the CPU and this exact verdict on screen
+before ExitBootServices (see xnu-loader's cpuinfo.c), so the decision is
+visible on hardware without a serial port.
+diff --git a/osfmk/i386/cpuid.c b/osfmk/i386/cpuid.c
+index e6aea1a..2851e6f 100644
+--- a/osfmk/i386/cpuid.c
++++ b/osfmk/i386/cpuid.c
+@@ -911,6 +911,23 @@ cpuid_set_cpufamily(i386_cpu_info_t *info_p)
+ 			cpufamily = CPUFAMILY_INTEL_ICELAKE;
+ 			break;
+ 		}
++
++		/*
++		 * Anything this table does not know is still x86-64 hardware this
++		 * kernel runs on: cpufamily only selects tuning and is reported to
++		 * user space.  Panicking instead is indistinguishable from a hang,
++		 * because cpu_init() -> cpuid_set_info() runs before machine_startup()
++		 * -> efi_init() maps the EFI runtime services and long before any
++		 * console exists, so neither the screen nor the NVRAM panic log shows
++		 * anything.  Map unknown models to the newest family we do know
++		 * (Ice Lake; newer parts are supersets) or, for pre-Skylake models, to
++		 * the Westmere-era default.
++		 */
++		if (cpufamily == CPUFAMILY_UNKNOWN) {
++			cpufamily = (info_p->cpuid_model >= CPUID_MODEL_SKYLAKE)
++			    ? CPUFAMILY_INTEL_ICELAKE
++			    : CPUFAMILY_INTEL_WESTMERE;
++		}
+ 		break;
+ 	}
+ 
